@@ -449,6 +449,147 @@ Deno.test("StageExecutionEngine clears ChatSession history between executeStages
   );
 });
 
+Deno.test("StageExecutionEngine isolates sequential batch stages from prior chat history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [
+      JSON.stringify({ seed: true }),
+      JSON.stringify({ refined: true }),
+    ],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages([
+    { name: "seed", instructions: "Generate seed output" },
+    { name: "refine", instructions: "Refine using previous stage output" },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 2);
+  assertEquals(seenPayloads[0].messages.length, 1);
+  assertEquals(seenPayloads[1].messages.length, 1);
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[1]),
+    '"stageIdentifier": "seed"',
+  );
+});
+
+Deno.test("StageExecutionEngine isolates iter item requests under parallelism", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [
+      JSON.stringify([{ id: 1 }, { id: 2 }, { id: 3 }]),
+      JSON.stringify({ normalized: 1 }),
+      JSON.stringify({ normalized: 2 }),
+      JSON.stringify({ normalized: 3 }),
+    ],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+    globalParallelism: 2,
+  });
+
+  const result = await engine.executeStages([
+    { name: "seed", instructions: "Emit array" },
+    {
+      name: "normalize",
+      mode: "iter",
+      parallelism: 2,
+      instructions: "Normalize each item",
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 4);
+  for (const payload of seenPayloads.slice(1)) {
+    assertEquals(payload.messages.length, 1);
+  }
+});
+
+Deno.test("StageExecutionEngine retries iter items without inheriting prior attempt chat history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [
+      JSON.stringify([{ id: 1 }]),
+      "not-json",
+      JSON.stringify({ repaired: true }),
+    ],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages([
+    { name: "seed", instructions: "Emit array" },
+    {
+      name: "repair",
+      mode: "iter",
+      instructions: "Repair the item",
+      retry: { enabled: true, maxAttempts: 2 },
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 3);
+  assertEquals(seenPayloads[2].messages.length, 1);
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[2]),
+    "Previous Attempt Failed:",
+  );
+});
+
+Deno.test("StageExecutionEngine isolates constrained stages from prior chat history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [
+      JSON.stringify({ id: 1 }),
+      JSON.stringify({ id: 2 }),
+    ],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const constrain = {
+    type: "object" as const,
+    shape: {
+      id: { type: "number" as const },
+    },
+  };
+
+  const result = await engine.executeStages([
+    {
+      name: "first",
+      instructions: "Emit object",
+      constrain,
+    },
+    {
+      name: "second",
+      instructions: "Emit object",
+      constrain,
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 2);
+  assertEquals(seenPayloads[0].messages.length, 1);
+  assertEquals(seenPayloads[1].messages.length, 1);
+});
+
 Deno.test("StageExecutionEngine applies per-stage reasoning to transport think flag", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
   const transport: ChatTransport = {

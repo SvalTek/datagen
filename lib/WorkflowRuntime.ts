@@ -77,6 +77,19 @@ interface RunCheckpoint {
   updatedAt: string;
 }
 
+async function resolveCanonicalWorkflowPath(path: string): Promise<string> {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    throw new Error(
+      `Workflow path '${path}' could not be resolved: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
+  }
+}
+
 function stringifyJson(value: unknown): string {
   return JSON.stringify(
     value,
@@ -262,6 +275,7 @@ async function runStreamingRecordTransform(
     checkpointEvery?: number;
     checkpointBaseOffset: number;
     pipelinePath: string;
+    resolvedPipelinePath: string;
     inputPath?: string;
     writeArtifacts: boolean;
   },
@@ -446,7 +460,7 @@ async function runStreamingRecordTransform(
       processedCount % input.checkpointEvery === 0
     ) {
       await writeRunCheckpoint(input.checkpointPath, {
-        pipelinePath: input.pipelinePath,
+        pipelinePath: input.resolvedPipelinePath,
         inputPath: input.inputPath,
         stageIdentifier: input.stageIdentifier,
         nextRecordOffset: input.checkpointBaseOffset + processedCount,
@@ -463,7 +477,7 @@ async function runStreamingRecordTransform(
 
   if (input.writeArtifacts && input.checkpointPath) {
     await writeRunCheckpoint(input.checkpointPath, {
-      pipelinePath: input.pipelinePath,
+      pipelinePath: input.resolvedPipelinePath,
       inputPath: input.inputPath,
       stageIdentifier: input.stageIdentifier,
       nextRecordOffset: input.checkpointBaseOffset + processedCount,
@@ -643,7 +657,9 @@ export async function executeWorkflowFile(
   input: ExecuteWorkflowFileInput,
 ): Promise<WorkflowRunSuccess> {
   const startedAt = new Date();
-  const resolvedWorkflowPath = await Deno.realPath(input.pipelinePath);
+  const resolvedWorkflowPath = await resolveCanonicalWorkflowPath(
+    input.pipelinePath,
+  );
   const pipeline = await loadPipelineFromFile(input.pipelinePath);
   const allowStreaming = input.allowStreaming ?? true;
   const writeArtifacts = input.writeArtifacts ?? true;
@@ -651,7 +667,22 @@ export async function executeWorkflowFile(
   const checkpoint = input.overrides.resumePath
     ? await loadRunCheckpoint(input.overrides.resumePath)
     : undefined;
-  if (checkpoint && checkpoint.pipelinePath !== input.pipelinePath) {
+  const resolvedCheckpointWorkflowPath = checkpoint
+    ? await resolveCanonicalWorkflowPath(checkpoint.pipelinePath).catch(
+      (error) => {
+        throw new Error(
+          `Checkpoint references a missing workflow file '${checkpoint.pipelinePath}': ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
+      },
+    )
+    : undefined;
+  if (
+    resolvedCheckpointWorkflowPath &&
+    resolvedCheckpointWorkflowPath !== resolvedWorkflowPath
+  ) {
     throw new Error(
       `Checkpoint pipelinePath '${checkpoint.pipelinePath}' does not match requested pipeline '${input.pipelinePath}'`,
     );
@@ -880,6 +911,7 @@ export async function executeWorkflowFile(
       checkpointEvery: input.overrides.checkpointEvery,
       checkpointBaseOffset: effectiveInput?.offset ?? 0,
       pipelinePath: input.pipelinePath,
+      resolvedPipelinePath: resolvedWorkflowPath,
       inputPath: effectiveInput?.path,
       writeArtifacts,
     })

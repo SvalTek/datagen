@@ -2,6 +2,7 @@ import {
   assertEquals,
   assertStringIncludes,
 } from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { relative } from "https://deno.land/std@0.203.0/path/mod.ts";
 
 function startLocalServer(
   handler: (req: Request) => Response | Promise<Response>,
@@ -2599,7 +2600,7 @@ stages:
 
 Deno.test({
   name:
-    "main.ts supports streaming record_transform with checkpoint and resume",
+    "main.ts supports streaming record_transform with canonical checkpoint resume paths",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     let callIndex = 0;
@@ -2667,6 +2668,12 @@ stages:
 `,
       );
 
+      const relativePipelinePath = relative(Deno.cwd(), pipelinePath).replace(
+        /\\/g,
+        "/",
+      );
+      const canonicalPipelinePath = await Deno.realPath(pipelinePath);
+
       const firstRun = await new Deno.Command(Deno.execPath(), {
         args: [
           "run",
@@ -2679,7 +2686,7 @@ stages:
           "full",
           "--checkpoint-every",
           "1",
-          pipelinePath,
+          relativePipelinePath,
         ],
         stdout: "piped",
         stderr: "piped",
@@ -2698,6 +2705,7 @@ stages:
       assertEquals(firstReport.ok, true);
       assertEquals(firstReport.processedCount, 2);
       assertEquals(checkpoint.nextRecordOffset, 2);
+      assertEquals(checkpoint.pipelinePath, canonicalPipelinePath);
       assertEquals(firstOutputLines.length, 2);
 
       const secondRun = await new Deno.Command(Deno.execPath(), {
@@ -2728,6 +2736,106 @@ stages:
       assertEquals(secondReport.resumeFrom, 2);
       assertEquals(secondReport.processedCount, 0);
       assertEquals(secondOutputLines.length, 2);
+    } finally {
+      await server.close();
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(inputPath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts fails clearly when resume checkpoint references a missing workflow file",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const server = startLocalServer(async () =>
+      Response.json({
+        choices: [{
+          message: {
+            content: "rewritten",
+          },
+        }],
+      })
+    );
+
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const inputPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-missing-checkpoint-workflow-",
+    });
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        JSON.stringify({
+          conversations: [
+            { from: "human", value: "Hi" },
+            { from: "gpt", value: "Original" },
+          ],
+        }),
+      );
+
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: missing-checkpoint-workflow
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turns
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles:
+        - gpt
+`,
+      );
+
+      const checkpointPath = `${outputDir}/missing-checkpoint-workflow.checkpoint.json`;
+      await Deno.writeTextFile(
+        checkpointPath,
+        JSON.stringify({
+          pipelinePath: `${outputDir.replace(/\\/g, "/")}/deleted.pipeline.yaml`,
+          stageIdentifier: "rewrite",
+          nextRecordOffset: 0,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--console",
+          "full",
+          "--resume",
+          checkpointPath,
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const reportPath = `${outputDir}/missing-checkpoint-workflow.report.json`;
+      const report = JSON.parse(await Deno.readTextFile(reportPath));
+
+      assertEquals(output.code, 2);
+      assertEquals(report.ok, false);
+      assertEquals(report.errorType, "RuntimeError");
+      assertStringIncludes(report.error.message, "Checkpoint references a missing workflow file");
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});

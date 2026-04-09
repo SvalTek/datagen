@@ -461,6 +461,12 @@ export class StageExecutionEngine {
     return Math.max(1, Math.min(stageParallelism, this.globalParallelism));
   }
 
+  private createIsolatedStageSession(): ChatSession {
+    const session = this.chatSession.fork();
+    session.clearHistory();
+    return session;
+  }
+
   private async runWithConcurrency<T>(
     total: number,
     concurrency: number,
@@ -533,6 +539,7 @@ export class StageExecutionEngine {
 
     let rawModelOutput: string | undefined;
     let parsedJsonOutput: unknown;
+    const stageSession = this.createIsolatedStageSession();
 
     if (stage.constrain) {
       let constrainSchema;
@@ -567,7 +574,7 @@ export class StageExecutionEngine {
       }
 
       try {
-        parsedJsonOutput = await this.chatSession.sendStructured(
+        parsedJsonOutput = await stageSession.sendStructured(
           finalPrompt,
           constrainSchema,
           completionOptions,
@@ -609,7 +616,7 @@ export class StageExecutionEngine {
       }
     } else {
       try {
-        rawModelOutput = await this.chatSession.send(
+        rawModelOutput = await stageSession.send(
           finalPrompt,
           completionOptions,
         );
