@@ -2,7 +2,7 @@
  * Copyright (C) 2025 Theros
  * GPLv3 or later — see <https://www.gnu.org/licenses/>
  */
-import { Output, generateText, streamText } from "ai";
+import { generateText, Output, streamText } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createOllama } from "ai-sdk-ollama";
 import type { ZodType } from "zod";
@@ -19,6 +19,10 @@ import { parseModelJson } from "./ModelJson.ts";
 export interface CompletionSettings {
   max_tokens?: number;
   temperature?: number;
+  num_ctx?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
   think?: boolean;
   reasoning_mode?: PipelineReasoningMode;
 }
@@ -38,8 +42,15 @@ export interface ChatTransportPayload {
   messages: any[];
   max_tokens?: number;
   temperature?: number;
+  num_ctx?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
   stream?: boolean;
   think?: boolean;
+  encapsulate_thinking?: boolean;
+  reasoning_format?: "none" | "deepseek";
+  reasoning_effort?: string;
   extra_body?: Record<string, unknown>;
   response_format?: {
     type: "json_object";
@@ -110,6 +121,14 @@ function applyReasoningFields(
     nextPayload.extra_body = Object.keys(rest).length > 0 ? rest : undefined;
   }
 
+  if (reasoningMode === "off") {
+    nextPayload.think = false;
+    nextPayload.encapsulate_thinking = false;
+    nextPayload.reasoning_format = "none";
+    nextPayload.reasoning_effort = "none";
+    return nextPayload;
+  }
+
   if (reasoningMode === "think") {
     nextPayload.think = reasoningRequested;
     return nextPayload;
@@ -123,6 +142,60 @@ function applyReasoningFields(
   }
 
   return nextPayload;
+}
+
+function buildOpenAICompatibleProviderOptions(input: {
+  numCtx?: number;
+  topP?: number;
+  topK?: number;
+  minP?: number;
+  think: boolean;
+  reasoningMode: PipelineReasoningMode;
+}): { openaiCompatible: Record<string, any> } {
+  const rawOptions: Record<string, any> = {
+    ...(input.numCtx !== undefined ? { num_ctx: input.numCtx } : {}),
+    ...(input.topP !== undefined ? { top_p: input.topP } : {}),
+    ...(input.topK !== undefined ? { top_k: input.topK } : {}),
+    ...(input.minP !== undefined ? { min_p: input.minP } : {}),
+  };
+
+  if (input.reasoningMode === "off") {
+    rawOptions.think = false;
+    rawOptions.encapsulate_thinking = false;
+    rawOptions.reasoning_format = "none";
+    rawOptions.reasoningEffort = "none";
+  } else if (input.reasoningMode === "think") {
+    rawOptions.think = input.think;
+  } else if (input.reasoningMode === "openai") {
+    rawOptions.extra_body = {
+      ...(
+        rawOptions.extra_body &&
+          typeof rawOptions.extra_body === "object" &&
+          !Array.isArray(rawOptions.extra_body)
+          ? rawOptions.extra_body as Record<string, any>
+          : {}
+      ),
+      reasoning: { enabled: input.think },
+    };
+  }
+
+  return { openaiCompatible: rawOptions };
+}
+
+function shouldUseReasoningSideChannel(input: {
+  think: boolean;
+  reasoningMode: PipelineReasoningMode;
+}): boolean {
+  return input.reasoningMode !== "off" && input.think;
+}
+
+function shouldUseStreamingTextSend(
+  backendOptions: ChatSessionBackendOptions,
+  input: { reasoningMode: PipelineReasoningMode },
+): boolean {
+  return (backendOptions.provider ?? defaultBackendOptions.provider) ===
+      "openai" &&
+    input.reasoningMode === "off";
 }
 
 function extractReasoningText(value: unknown): string {
@@ -144,10 +217,40 @@ function extractReasoningText(value: unknown): string {
   return "";
 }
 
+function extractMessageReasoningText(message: unknown): string {
+  if (!message || typeof message !== "object") return "";
+  const record = message as Record<string, unknown>;
+  return extractReasoningText(record.reasoning_content) ||
+    extractReasoningText(record.reasoning) ||
+    extractReasoningText(record.thinking);
+}
+
+function mergeTaggedReasoningIntoReply(
+  reply: string,
+  reasoning: string,
+): string {
+  const trimmedReply = reply.trim();
+  const trimmedReasoning = reasoning.trim();
+  if (
+    !trimmedReasoning.includes("<think>") ||
+    !trimmedReasoning.includes("</think>") ||
+    trimmedReply.includes("<think>")
+  ) {
+    return trimmedReply;
+  }
+
+  return trimmedReply
+    ? `${trimmedReasoning}\n${trimmedReply}`
+    : trimmedReasoning;
+}
+
 class StructuredOutputError extends Error {
   rawOutput?: string;
 
-  constructor(message: string, options?: { cause?: unknown; rawOutput?: string }) {
+  constructor(
+    message: string,
+    options?: { cause?: unknown; rawOutput?: string },
+  ) {
     super(message, options);
     this.name = "StructuredOutputError";
     this.rawOutput = options?.rawOutput;
@@ -166,7 +269,9 @@ function coerceStructuredOutputError(error: unknown): StructuredOutputError {
     : undefined;
 
   return new StructuredOutputError(
-    error instanceof Error ? error.message : "Structured output generation failed",
+    error instanceof Error
+      ? error.message
+      : "Structured output generation failed",
     {
       cause: error,
       rawOutput,
@@ -211,7 +316,10 @@ export class OpenAICompatibleTransport implements ChatTransport {
   private readonly httpReferer?: string;
   private readonly xTitle?: string;
 
-  constructor(endpoint: string, options: OpenAICompatibleTransportOptions = {}) {
+  constructor(
+    endpoint: string,
+    options: OpenAICompatibleTransportOptions = {},
+  ) {
     if (!endpoint.endsWith("/")) endpoint += "/";
     this.endpoint = endpoint + "v1/chat/completions";
     this.apiKey = options.apiKey?.trim() || undefined;
@@ -291,7 +399,9 @@ export class OpenAICompatibleTransport implements ChatTransport {
           const json = JSON.parse(ssePayload);
           const token = json.choices?.[0]?.delta?.content;
           if (token) onToken(token);
-        } catch {}
+        } catch {
+          // Ignore malformed SSE fragments from permissive local backends.
+        }
       };
 
       while (!stopRequested) {
@@ -326,7 +436,9 @@ export class OpenAICompatibleTransport implements ChatTransport {
     } finally {
       try {
         await reader.cancel();
-      } catch {}
+      } catch {
+        // Reader cancellation can race with stream closure.
+      }
     }
   }
 }
@@ -336,7 +448,9 @@ function toAiMessages(
   systemMessage: string,
   content: string,
 ): Array<{ role: "user" | "assistant" | "system"; content: string }> {
-  const messages: Array<{ role: "user" | "assistant" | "system"; content: string }> = [];
+  const messages: Array<
+    { role: "user" | "assistant" | "system"; content: string }
+  > = [];
   if (systemMessage.trim()) {
     messages.push({ role: "system", content: systemMessage });
   }
@@ -348,6 +462,12 @@ function toAiMessages(
 function resolveChatModel(
   model: string,
   backendOptions: ChatSessionBackendOptions,
+  completionOptions?: {
+    numCtx?: number;
+    topP?: number;
+    topK?: number;
+    minP?: number;
+  },
 ): unknown {
   const provider = backendOptions.provider ?? defaultBackendOptions.provider;
   const endpoint = normalizeEndpoint(backendOptions.endpoint);
@@ -364,31 +484,62 @@ function resolveChatModel(
       headers["X-Title"] = backendOptions.xTitle.trim();
     }
     const client = createOpenAICompatible({
-      name: "openai-compatible",
+      name: "openaiCompatible",
       baseURL: `${endpoint}v1`,
       apiKey: backendOptions.apiKey?.trim() || undefined,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       supportsStructuredOutputs: structuredOutputMode === "object",
     } as any);
 
-    if (typeof (client as { chatModel?: (value: string) => unknown }).chatModel === "function") {
-      return (client as { chatModel: (value: string) => unknown }).chatModel(model);
+    if (
+      typeof (client as { chatModel?: (value: string) => unknown })
+        .chatModel === "function"
+    ) {
+      return (client as { chatModel: (value: string) => unknown }).chatModel(
+        model,
+      );
     }
     if (typeof client === "function") {
       return (client as (value: string) => unknown)(model);
     }
-    throw new Error("OpenAI-compatible provider could not resolve a chat model");
+    throw new Error(
+      "OpenAI-compatible provider could not resolve a chat model",
+    );
   }
 
   if (provider === "ollama") {
+    const ollamaSettings = (() => {
+      const options: Record<string, unknown> = {};
+      if (completionOptions?.numCtx !== undefined) {
+        options.num_ctx = completionOptions.numCtx;
+      }
+      if (completionOptions?.topP !== undefined) {
+        options.top_p = completionOptions.topP;
+      }
+      if (completionOptions?.topK !== undefined) {
+        options.top_k = completionOptions.topK;
+      }
+      if (completionOptions?.minP !== undefined) {
+        options.min_p = completionOptions.minP;
+      }
+      return Object.keys(options).length > 0 ? { options } : undefined;
+    })();
     const client = createOllama({
       baseURL: endpoint,
     } as any);
     if (typeof client === "function") {
-      return (client as (value: string) => unknown)(model);
+      return (client as (value: string, settings?: unknown) => unknown)(
+        model,
+        ollamaSettings,
+      );
     }
-    if (typeof (client as { chatModel?: (value: string) => unknown }).chatModel === "function") {
-      return (client as { chatModel: (value: string) => unknown }).chatModel(model);
+    if (
+      typeof (client as { chatModel?: (value: string) => unknown })
+        .chatModel === "function"
+    ) {
+      return (client as {
+        chatModel: (value: string, settings?: unknown) => unknown;
+      }).chatModel(model, ollamaSettings);
     }
     throw new Error("Ollama provider could not resolve a chat model");
   }
@@ -487,7 +638,12 @@ export class ChatSession {
   private resolveEffectiveOptions(options: CompletionSettings) {
     return {
       maxTokens: options.max_tokens ?? this.defaultOptions.max_tokens ?? 1000,
-      temperature: options.temperature ?? this.defaultOptions.temperature ?? 0.7,
+      temperature: options.temperature ?? this.defaultOptions.temperature ??
+        0.7,
+      numCtx: options.num_ctx ?? this.defaultOptions.num_ctx,
+      topP: options.top_p ?? this.defaultOptions.top_p,
+      topK: options.top_k ?? this.defaultOptions.top_k,
+      minP: options.min_p ?? this.defaultOptions.min_p,
       think: options.think ?? this.defaultOptions.think ?? false,
       reasoningMode: resolveReasoningMode(
         options.reasoning_mode ?? this.defaultOptions.reasoning_mode,
@@ -498,46 +654,110 @@ export class ChatSession {
   async send(
     content: string,
     options: CompletionSettings = {},
+    internalOptions: { useStreamingTextSend?: boolean } = {},
   ): Promise<string> {
     const messages = this.buildMessages(content);
     const resolvedOptions = this.resolveEffectiveOptions(options);
 
     if (this.transport) {
       const res = await this.transport.request(
-        applyReasoningFields({
-          model: this.model,
-          messages,
-          max_tokens: resolvedOptions.maxTokens,
-          temperature: resolvedOptions.temperature,
-          stream: false,
-        }, resolvedOptions.think, resolvedOptions.reasoningMode),
+        applyReasoningFields(
+          {
+            model: this.model,
+            messages,
+            max_tokens: resolvedOptions.maxTokens,
+            temperature: resolvedOptions.temperature,
+            num_ctx: resolvedOptions.numCtx,
+            top_p: resolvedOptions.topP,
+            top_k: resolvedOptions.topK,
+            min_p: resolvedOptions.minP,
+            stream: false,
+          },
+          resolvedOptions.think,
+          resolvedOptions.reasoningMode,
+        ),
       );
 
-      const thoughts = (res.choices?.[0]?.message?.reasoning ?? "").toString();
+      const message = res.choices?.[0]?.message;
+      const shouldUseReasoning = shouldUseReasoningSideChannel(
+        resolvedOptions,
+      );
+      const thoughts = shouldUseReasoning
+        ? extractMessageReasoningText(message)
+        : "";
       if (thoughts.trim()) {
         this.debugHooks.onThoughts?.(thoughts.trim());
       }
 
-      const reply = (res.choices?.[0]?.message?.content ?? "").toString();
+      const reply = mergeTaggedReasoningIntoReply(
+        (message?.content ?? "").toString(),
+        thoughts,
+      );
       this.add("user", content);
       this.add("assistant", reply);
-      return reply.trim();
+      return reply;
     }
 
-    const modelInstance = resolveChatModel(this.model, this.backendOptions);
+    const modelInstance = resolveChatModel(
+      this.model,
+      this.backendOptions,
+      resolvedOptions,
+    );
+    const providerOptions = this.backendOptions.provider === "openai"
+      ? buildOpenAICompatibleProviderOptions(resolvedOptions)
+      : undefined;
+    if (
+      (internalOptions.useStreamingTextSend ?? true) &&
+      shouldUseStreamingTextSend(this.backendOptions, resolvedOptions)
+    ) {
+      const result = streamText({
+        model: modelInstance as any,
+        messages,
+        maxOutputTokens: resolvedOptions.maxTokens,
+        temperature: resolvedOptions.temperature,
+        topP: resolvedOptions.topP,
+        providerOptions,
+        onError: () => {},
+      });
+
+      let reply = "";
+      for await (const part of result.fullStream) {
+        if (part.type === "text-delta") {
+          reply += part.text;
+          continue;
+        }
+        if (part.type === "error") {
+          throw part.error instanceof Error
+            ? part.error
+            : new Error(String(part.error));
+        }
+      }
+
+      this.add("user", content);
+      this.add("assistant", reply);
+      return reply;
+    }
+
     const res = await generateText({
       model: modelInstance as any,
       messages,
       maxOutputTokens: resolvedOptions.maxTokens,
       temperature: resolvedOptions.temperature,
+      topP: resolvedOptions.topP,
+      providerOptions,
     });
 
-    const thoughts = extractReasoningText((res as unknown as Record<string, unknown>).reasoning);
+    const shouldUseReasoning = shouldUseReasoningSideChannel(resolvedOptions);
+    const thoughts = shouldUseReasoning
+      ? extractReasoningText(
+        (res as unknown as Record<string, unknown>).reasoning,
+      )
+      : "";
     if (thoughts) {
       this.debugHooks.onThoughts?.(thoughts);
     }
 
-    const reply = (res.text ?? "").trim();
+    const reply = mergeTaggedReasoningIntoReply(res.text ?? "", thoughts);
     this.add("user", content);
     this.add("assistant", reply);
     return reply;
@@ -559,32 +779,47 @@ export class ChatSession {
         );
       }
 
-      const raw = structuredOutputMode === "json" || structuredOutputMode === "json-array"
-        ? await (async () => {
-          const messages = this.buildMessages(content);
-          const resolvedOptions = this.resolveEffectiveOptions(options);
-          const res = await this.transport!.request(
-            applyReasoningFields({
-              model: this.model,
-              messages,
-              max_tokens: resolvedOptions.maxTokens,
-              temperature: resolvedOptions.temperature,
-              stream: false,
-              response_format: { type: "json_object" },
-            }, resolvedOptions.think, resolvedOptions.reasoningMode),
-          );
+      const raw =
+        structuredOutputMode === "json" || structuredOutputMode === "json-array"
+          ? await (async () => {
+            const messages = this.buildMessages(content);
+            const resolvedOptions = this.resolveEffectiveOptions(options);
+            const res = await this.transport!.request(
+              applyReasoningFields(
+                {
+                  model: this.model,
+                  messages,
+                  max_tokens: resolvedOptions.maxTokens,
+                  temperature: resolvedOptions.temperature,
+                  num_ctx: resolvedOptions.numCtx,
+                  top_p: resolvedOptions.topP,
+                  top_k: resolvedOptions.topK,
+                  min_p: resolvedOptions.minP,
+                  stream: false,
+                  response_format: { type: "json_object" },
+                },
+                resolvedOptions.think,
+                resolvedOptions.reasoningMode,
+              ),
+            );
 
-          const thoughts = (res.choices?.[0]?.message?.reasoning ?? "").toString();
-          if (thoughts.trim()) {
-            this.debugHooks.onThoughts?.(thoughts.trim());
-          }
+            const shouldUseReasoning = shouldUseReasoningSideChannel(
+              resolvedOptions,
+            );
+            const thoughts = shouldUseReasoning
+              ? extractMessageReasoningText(res.choices?.[0]?.message)
+              : "";
+            if (thoughts.trim()) {
+              this.debugHooks.onThoughts?.(thoughts.trim());
+            }
 
-          const reply = (res.choices?.[0]?.message?.content ?? "").toString().trim();
-          this.add("user", content);
-          this.add("assistant", reply);
-          return reply;
-        })()
-        : await this.send(content, options);
+            const reply = (res.choices?.[0]?.message?.content ?? "").toString()
+              .trim();
+            this.add("user", content);
+            this.add("assistant", reply);
+            return reply;
+          })()
+          : await this.send(content, options);
 
       const normalizedRaw = structuredOutputMode === "json-array"
         ? stripOuterJsonArray(raw)
@@ -605,7 +840,14 @@ export class ChatSession {
 
     const messages = this.buildMessages(content);
     const resolvedOptions = this.resolveEffectiveOptions(options);
-    const modelInstance = resolveChatModel(this.model, this.backendOptions);
+    const modelInstance = resolveChatModel(
+      this.model,
+      this.backendOptions,
+      resolvedOptions,
+    );
+    const providerOptions = this.backendOptions.provider === "openai"
+      ? buildOpenAICompatibleProviderOptions(resolvedOptions)
+      : undefined;
     if (structuredOutputMode === "object") {
       try {
         const res = await generateText({
@@ -613,10 +855,19 @@ export class ChatSession {
           messages,
           maxOutputTokens: resolvedOptions.maxTokens,
           temperature: resolvedOptions.temperature,
+          topP: resolvedOptions.topP,
+          providerOptions,
           output: Output.object({ schema }),
         });
 
-        const thoughts = extractReasoningText((res as unknown as Record<string, unknown>).reasoning);
+        const shouldUseReasoning = shouldUseReasoningSideChannel(
+          resolvedOptions,
+        );
+        const thoughts = shouldUseReasoning
+          ? extractReasoningText(
+            (res as unknown as Record<string, unknown>).reasoning,
+          )
+          : "";
         if (thoughts) {
           this.debugHooks.onThoughts?.(thoughts);
         }
@@ -630,17 +881,28 @@ export class ChatSession {
       }
     }
 
-    if (structuredOutputMode === "json" || structuredOutputMode === "json-array") {
+    if (
+      structuredOutputMode === "json" || structuredOutputMode === "json-array"
+    ) {
       try {
         const res = await generateText({
           model: modelInstance as any,
           messages,
           maxOutputTokens: resolvedOptions.maxTokens,
           temperature: resolvedOptions.temperature,
+          topP: resolvedOptions.topP,
+          providerOptions,
           output: Output.json(),
         });
 
-        const thoughts = extractReasoningText((res as unknown as Record<string, unknown>).reasoning);
+        const shouldUseReasoning = shouldUseReasoningSideChannel(
+          resolvedOptions,
+        );
+        const thoughts = shouldUseReasoning
+          ? extractReasoningText(
+            (res as unknown as Record<string, unknown>).reasoning,
+          )
+          : "";
         if (thoughts) {
           this.debugHooks.onThoughts?.(thoughts);
         }
@@ -664,7 +926,9 @@ export class ChatSession {
       }
     }
 
-    const raw = await this.send(content, options);
+    const raw = await this.send(content, options, {
+      useStreamingTextSend: false,
+    });
     let parsed: unknown;
     try {
       parsed = parseModelJson(raw);
@@ -690,13 +954,21 @@ export class ChatSession {
     if (this.transport) {
       if (this.transport.stream) {
         await this.transport.stream(
-          applyReasoningFields({
-            model: this.model,
-            messages,
-            max_tokens: resolvedOptions.maxTokens,
-            temperature: resolvedOptions.temperature,
-            stream: true,
-          }, resolvedOptions.think, resolvedOptions.reasoningMode),
+          applyReasoningFields(
+            {
+              model: this.model,
+              messages,
+              max_tokens: resolvedOptions.maxTokens,
+              temperature: resolvedOptions.temperature,
+              num_ctx: resolvedOptions.numCtx,
+              top_p: resolvedOptions.topP,
+              top_k: resolvedOptions.topK,
+              min_p: resolvedOptions.minP,
+              stream: true,
+            },
+            resolvedOptions.think,
+            resolvedOptions.reasoningMode,
+          ),
           (token) => {
             assistantReply += token;
             onToken(token);
@@ -713,17 +985,35 @@ export class ChatSession {
       return;
     }
 
-    const modelInstance = resolveChatModel(this.model, this.backendOptions);
+    const modelInstance = resolveChatModel(
+      this.model,
+      this.backendOptions,
+      resolvedOptions,
+    );
+    const providerOptions = this.backendOptions.provider === "openai"
+      ? buildOpenAICompatibleProviderOptions(resolvedOptions)
+      : undefined;
     const result = streamText({
       model: modelInstance as any,
       messages,
       maxOutputTokens: resolvedOptions.maxTokens,
       temperature: resolvedOptions.temperature,
+      topP: resolvedOptions.topP,
+      providerOptions,
+      onError: () => {},
     });
 
-    for await (const token of result.textStream) {
-      assistantReply += token;
-      onToken(token);
+    for await (const part of result.fullStream) {
+      if (part.type === "text-delta") {
+        assistantReply += part.text;
+        onToken(part.text);
+        continue;
+      }
+      if (part.type === "error") {
+        throw part.error instanceof Error
+          ? part.error
+          : new Error(String(part.error));
+      }
     }
 
     this.add("user", content);

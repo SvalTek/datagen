@@ -1,0 +1,2 @@
+{"id":"case-a","conversations":[{"from":"human","value":"Hi"},{"from":"assistant","value":"*text <think>monolog</think>* text"}]}
+{"id":"case-b","conversations":[{"from":"human","value":"Hi again"},{"from":"assistant","value":"*He sighed loudly* \"Yes i know\"\n*<think>monolog</think>*\nAs he exited the room"}]}

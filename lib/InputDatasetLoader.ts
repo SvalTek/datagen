@@ -31,7 +31,9 @@ export function inferInputFormat(
   );
 }
 
-async function* readNonEmptyLines(path: string): AsyncGenerator<{ line: string; lineNo: number }> {
+async function* readNonEmptyLines(
+  path: string,
+): AsyncGenerator<{ line: string; lineNo: number }> {
   const file = await Deno.open(path, { read: true });
   const decoder = new TextDecoder();
   const buffer = new Uint8Array(64 * 1024);
@@ -205,7 +207,9 @@ export async function* streamInputDataset(
     }
 
     if (seenRecords >= offset) {
-      const record = input.remap ? remapInputDataset([parsed], input.remap)[0] : parsed;
+      const record = input.remap
+        ? remapInputDataset([parsed], input.remap)[0]
+        : parsed;
       yield record;
       yieldedRecords++;
       if (limit !== undefined && yieldedRecords >= limit) {
@@ -215,6 +219,34 @@ export async function* streamInputDataset(
 
     seenRecords++;
   }
+}
+
+export async function countInputDatasetRecords(
+  input: PipelineInputConfig,
+): Promise<number> {
+  const format = input.format ?? inferInputFormat(input.path);
+  if (format === "json") {
+    const fileText = await Deno.readTextFile(input.path);
+    return applyRecordSlice(parseJsonArray(fileText, input.path), input).length;
+  }
+
+  const offset = input.offset ?? 0;
+  const limit = input.limit;
+  let seenRecords = 0;
+  let countedRecords = 0;
+
+  for await (const { line } of readNonEmptyLines(input.path)) {
+    if (!line) continue;
+    if (seenRecords >= offset) {
+      countedRecords++;
+      if (limit !== undefined && countedRecords >= limit) {
+        break;
+      }
+    }
+    seenRecords++;
+  }
+
+  return countedRecords;
 }
 
 export async function loadInputDataset(

@@ -241,6 +241,32 @@ Optional default completion temperature.
 
 Can be overridden by CLI `--temperature`.
 
+### `numCtx`
+
+Optional default context window for provider backends that support it.
+
+For Ollama-backed requests this maps to `num_ctx`.
+
+Can be overridden by CLI `--num-ctx`.
+
+### `topP`
+
+Optional default nucleus sampling probability for completions.
+
+Can be overridden by CLI `--top-p`.
+
+### `topK`
+
+Optional default top-k sampling limit for completions.
+
+Can be overridden by CLI `--top-k`.
+
+### `minP`
+
+Optional default minimum probability threshold for completions.
+
+Can be overridden by CLI `--min-p`.
+
 ### `outputDir`
 
 Optional output directory for the final JSONL dataset and default report file.
@@ -262,8 +288,8 @@ Notes:
 
 - repeated runs are independent
 - repeated runs are currently only supported for non-streaming workflows
-- repeated JSONL output preserves the normal line-oriented shape of each repeat's
-  final stage output
+- repeated JSONL output preserves the normal line-oriented shape of each
+  repeat's final stage output
 - when `repeat > 1`, the final report stores per-repeat outputs as arrays under
   `result.outputsByStage`
 - the top-level run report also includes `repeatCount` and `completedRepeats`
@@ -552,6 +578,9 @@ This is the main task instruction for the stage.
 
 Optional system prompt string.
 
+Datagen sends this through the model provider's system-message role where
+supported. It is not appended to the normal user prompt text.
+
 ### `rules`
 
 Optional prompt-only guidance block.
@@ -569,6 +598,9 @@ This is not a runtime validator. It only affects prompting.
 ### `history`
 
 Optional extra context string appended to the prompt.
+
+This is prompt text only. It is not chat-session memory, and it does not create
+assistant/user history messages.
 
 ### `examples`
 
@@ -729,6 +761,9 @@ transform:
       local text = Datagen.get(turn, "value", "")
       turn.length_class = (#text <= 500) and "short" or "long"
       return turn
+  turnPostprocess:
+    source: file
+    filePath: ./lua/fix_inline_think.lua
   turnWhen:
     path: length_class
     equals: short
@@ -752,6 +787,14 @@ Field meanings:
   - optional Lua hook that runs once for each target turn before rewrite
   - must return one JSON object representing the target turn
   - useful for annotating turns with derived fields such as `length_class`
+  - Lua context includes `ctx.turn`, `ctx.record`, `ctx.turnIndex`,
+    `ctx.priorTurns`, and `ctx.transform`
+- `turnPostprocess`
+  - optional Lua hook that runs once for each rewritten target turn after the
+    model response is normalized and before validators run
+  - must return one JSON object representing the target turn
+  - useful for deterministic cleanup/fixup of rewrite output such as repairing
+    inline wrappers or normalizing formatting
   - Lua context includes `ctx.turn`, `ctx.record`, `ctx.turnIndex`,
     `ctx.priorTurns`, and `ctx.transform`
 - `turnWhen`
@@ -863,7 +906,9 @@ Lua bindings:
 - Datagen also injects utility bindings including `get/has/set/clone`,
   JSON/string helpers, and `textTemplate(...)`
 - Datagen injects `LLM.generate(...)` and `LLM.generateObject(...)` bound to the
-  current workflow run's model session (also available as `Datagen.LLM`)
+  current workflow run's model settings (also available as `Datagen.LLM`)
+- each Lua `LLM.*` helper call uses an isolated model request; include prior Lua
+  outputs in the next prompt explicitly when you want the model to see them
 - See [Lua Stage Reference](./lua-stage-reference.md) for the full binding
   contract and runtime-global guarantees
 
@@ -935,8 +980,8 @@ Notes:
 - `record_transform` validates rewritten turns before patching and validates the
   final transformed record after patching
 - turn-level failures in `record_transform` usually preserve the original turn
-  and emit warnings, but fatal model-call failures can still fail the stage
-  (for example auth failures and streaming rewrite path failures)
+  and emit warnings, but fatal model-call failures can still fail the stage (for
+  example auth failures and streaming rewrite path failures)
 
 ### `retry`
 

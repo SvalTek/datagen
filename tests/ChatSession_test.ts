@@ -1,13 +1,10 @@
-import {
-  assertEquals,
-  assertRejects,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertRejects } from "@std/assert";
 import { z } from "zod";
 import {
   ChatSession,
-  OpenAICompatibleTransport,
   type ChatTransport,
   type ChatTransportPayload,
+  OpenAICompatibleTransport,
 } from "../lib/ChatSession.ts";
 
 function makeStreamResponse(chunks: string[]): Response {
@@ -51,22 +48,46 @@ Deno.test("ChatSession.send stores user+assistant history and preserves zero val
     async request(payload) {
       requestPayloads.push(payload);
       return {
-        choices: [{ message: { content: `assistant-${requestPayloads.length}` } }],
+        choices: [{
+          message: { content: `assistant-${requestPayloads.length}` },
+        }],
       };
     },
   };
 
   const chat = new ChatSession(
     "mock-model",
-    { max_tokens: 111, temperature: 0.9 },
+    {
+      max_tokens: 111,
+      temperature: 0.9,
+      num_ctx: 12288,
+      top_p: 0.95,
+      top_k: 40,
+      min_p: 0.05,
+    },
     transport,
   );
 
-  await chat.send("hello", { max_tokens: 0, temperature: 0 });
+  await chat.send("hello", {
+    max_tokens: 0,
+    temperature: 0,
+    num_ctx: 0,
+    top_p: 0,
+    top_k: 0,
+    min_p: 0,
+  });
   await chat.send("follow-up");
 
   assertEquals(requestPayloads[0].max_tokens, 0);
   assertEquals(requestPayloads[0].temperature, 0);
+  assertEquals(requestPayloads[0].num_ctx, 0);
+  assertEquals(requestPayloads[0].top_p, 0);
+  assertEquals(requestPayloads[0].top_k, 0);
+  assertEquals(requestPayloads[0].min_p, 0);
+  assertEquals(requestPayloads[1].num_ctx, 12288);
+  assertEquals(requestPayloads[1].top_p, 0.95);
+  assertEquals(requestPayloads[1].top_k, 40);
+  assertEquals(requestPayloads[1].min_p, 0.05);
   assertEquals(
     requestPayloads[1].messages.map((m) => `${m.role}:${m.content}`),
     ["user:hello", "assistant:assistant-1", "user:follow-up"],
@@ -93,7 +114,14 @@ Deno.test("ChatSession.stream stores streamed assistant reply and handles undefi
 
   const chat = new ChatSession(
     "mock-model",
-    { max_tokens: 77, temperature: 0 },
+    {
+      max_tokens: 77,
+      temperature: 0,
+      num_ctx: 8192,
+      top_p: 0.9,
+      top_k: 20,
+      min_p: 0.1,
+    },
     transport,
   );
 
@@ -103,6 +131,10 @@ Deno.test("ChatSession.stream stores streamed assistant reply and handles undefi
   assertEquals(seenTokens.join(""), "AB");
   assertEquals(streamPayloads[0].max_tokens, 77);
   assertEquals(streamPayloads[0].temperature, 0);
+  assertEquals(streamPayloads[0].num_ctx, 8192);
+  assertEquals(streamPayloads[0].top_p, 0.9);
+  assertEquals(streamPayloads[0].top_k, 20);
+  assertEquals(streamPayloads[0].min_p, 0.1);
   assertEquals(
     requestPayloads[0].messages.map((m) => `${m.role}:${m.content}`),
     ["user:hi", "assistant:AB", "user:after-stream"],
@@ -127,7 +159,7 @@ Deno.test("ChatSession.send forwards model reasoning to debug hooks when present
 
   const chat = new ChatSession(
     "mock-model",
-    {},
+    { think: true, reasoning_mode: "think" },
     transport,
     {
       onThoughts: (value) => thoughts.push(value),
@@ -139,7 +171,63 @@ Deno.test("ChatSession.send forwards model reasoning to debug hooks when present
   assertEquals(thoughts, ["internal plan"]);
 });
 
-Deno.test("ChatSession send defaults reasoning transport mode to off", async () => {
+Deno.test("ChatSession.send preserves tagged reasoning in returned text", async () => {
+  const thoughts: string[] = [];
+  const transport: ChatTransport = {
+    endpoint: "mock://chat",
+    async request() {
+      return {
+        choices: [{
+          message: {
+            content: "visible answer",
+            reasoning: "<think>inner monolog</think>",
+          },
+        }],
+      };
+    },
+  };
+
+  const chat = new ChatSession(
+    "mock-model",
+    { think: true, reasoning_mode: "think" },
+    transport,
+    {
+      onThoughts: (value) => thoughts.push(value),
+    },
+  );
+
+  const reply = await chat.send("hello");
+
+  assertEquals(reply, "<think>inner monolog</think>\nvisible answer");
+  assertEquals(thoughts, ["<think>inner monolog</think>"]);
+});
+
+Deno.test("ChatSession.send preserves tagged thinking in returned text", async () => {
+  const transport: ChatTransport = {
+    endpoint: "mock://chat",
+    async request() {
+      return {
+        choices: [{
+          message: {
+            content: "visible answer",
+            thinking: "<think>inner monolog</think>",
+          },
+        }],
+      };
+    },
+  };
+
+  const chat = new ChatSession(
+    "mock-model",
+    { think: true, reasoning_mode: "think" },
+    transport,
+  );
+  const reply = await chat.send("hello");
+
+  assertEquals(reply, "<think>inner monolog</think>\nvisible answer");
+});
+
+Deno.test("ChatSession send disables think transport field in off mode", async () => {
   const requestPayloads: ChatTransportPayload[] = [];
   const transport: ChatTransport = {
     endpoint: "mock://chat",
@@ -152,8 +240,42 @@ Deno.test("ChatSession send defaults reasoning transport mode to off", async () 
   const chat = new ChatSession("mock-model", { think: true }, transport);
   await chat.send("hello");
 
-  assertEquals(requestPayloads[0].think, undefined);
+  assertEquals(requestPayloads[0].think, false);
+  assertEquals(requestPayloads[0].encapsulate_thinking, false);
+  assertEquals(requestPayloads[0].reasoning_format, "none");
+  assertEquals(requestPayloads[0].reasoning_effort, "none");
   assertEquals(requestPayloads[0].extra_body, undefined);
+});
+
+Deno.test("ChatSession.send does not merge side-channel reasoning in off mode", async () => {
+  const thoughts: string[] = [];
+  const transport: ChatTransport = {
+    endpoint: "mock://chat",
+    async request() {
+      return {
+        choices: [{
+          message: {
+            content: "visible answer",
+            reasoning_content: "<think>hidden side channel</think>",
+          },
+        }],
+      };
+    },
+  };
+
+  const chat = new ChatSession(
+    "mock-model",
+    { think: true },
+    transport,
+    {
+      onThoughts: (value) => thoughts.push(value),
+    },
+  );
+
+  const reply = await chat.send("hello");
+
+  assertEquals(reply, "visible answer");
+  assertEquals(thoughts, []);
 });
 
 Deno.test("ChatSession send emits think transport field in think mode", async () => {
@@ -244,7 +366,96 @@ Deno.test("ChatSession fork preserves reasoning transport mode and stream uses s
 });
 
 Deno.test({
-  name: "ChatSession.sendStructured defaults to off mode and performs local JSON parsing",
+  name: "ChatSession.send disables think in AI SDK OpenAI-compatible off mode",
+  permissions: { net: true },
+  async fn() {
+    const thoughts: string[] = [];
+    let requestBody: any;
+    const server = startLocalServer(async (req) => {
+      requestBody = await req.json();
+      return makeStreamResponse([
+        'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","content":"visible "}}]}\n\n',
+        'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","content":"answer with <think>literal</think>"}}]}\n\n',
+        'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[{"index":0,"finish_reason":"stop","delta":{"role":"assistant","content":""}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    });
+
+    try {
+      const chat = new ChatSession(
+        "mock-model",
+        { think: true },
+        {
+          provider: "openai",
+          endpoint: server.baseUrl,
+        },
+        {
+          onThoughts: (value) => thoughts.push(value),
+        },
+      );
+
+      const reply = await chat.send("hello");
+
+      assertEquals(requestBody.think, false);
+      assertEquals(requestBody.encapsulate_thinking, false);
+      assertEquals(requestBody.reasoning_format, "none");
+      assertEquals(requestBody.reasoning_effort, "none");
+      assertEquals(requestBody.stream, true);
+      assertEquals(reply, "visible answer with <think>literal</think>");
+      assertEquals(thoughts, []);
+    } finally {
+      await server.close();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "ChatSession.send preserves AI SDK side-channel reasoning when think mode is enabled",
+  permissions: { net: true },
+  async fn() {
+    const thoughts: string[] = [];
+    let requestBody: any;
+    const server = startLocalServer(async (req) => {
+      requestBody = await req.json();
+      return Response.json({
+        choices: [{
+          message: {
+            content: "visible answer",
+            reasoning_content: "<think>inner monolog</think>",
+          },
+          finish_reason: "stop",
+        }],
+      });
+    });
+
+    try {
+      const chat = new ChatSession(
+        "mock-model",
+        { think: true, reasoning_mode: "think" },
+        {
+          provider: "openai",
+          endpoint: server.baseUrl,
+        },
+        {
+          onThoughts: (value) => thoughts.push(value),
+        },
+      );
+
+      const reply = await chat.send("hello");
+
+      assertEquals(requestBody.think, true);
+      assertEquals(reply, "<think>inner monolog</think>\nvisible answer");
+      assertEquals(thoughts, ["<think>inner monolog</think>"]);
+    } finally {
+      await server.close();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "ChatSession.sendStructured defaults to off mode and performs local JSON parsing",
   permissions: { net: true },
   async fn() {
     let requestBody: any;
@@ -286,7 +497,8 @@ Deno.test({
 });
 
 Deno.test({
-  name: "ChatSession.sendStructured uses backend json mode when structuredOutputMode is json",
+  name:
+    "ChatSession.sendStructured uses backend json mode when structuredOutputMode is json",
   permissions: { net: true },
   async fn() {
     let requestBody: any;
@@ -330,7 +542,8 @@ Deno.test({
 });
 
 Deno.test({
-  name: "ChatSession.sendStructured uses schema mode when structuredOutputMode is object",
+  name:
+    "ChatSession.sendStructured uses schema mode when structuredOutputMode is object",
   permissions: { net: true },
   async fn() {
     let requestBody: any;
@@ -374,7 +587,8 @@ Deno.test({
 });
 
 Deno.test({
-  name: "ChatSession.sendStructured strips one outer array wrapper in json-array mode",
+  name:
+    "ChatSession.sendStructured strips one outer array wrapper in json-array mode",
   permissions: { net: true },
   async fn() {
     let requestBody: any;
@@ -418,7 +632,8 @@ Deno.test({
 });
 
 Deno.test({
-  name: "OpenAICompatibleTransport.request sends bearer auth header when api key is configured",
+  name:
+    "OpenAICompatibleTransport.request sends bearer auth header when api key is configured",
   permissions: { net: true },
   async fn() {
     let authorizationHeader = "";
@@ -473,7 +688,11 @@ Deno.test({
       const tokens: string[] = [];
 
       await transport.stream(
-        { model: "mock-model", messages: [{ role: "user", content: "ping" }], stream: true },
+        {
+          model: "mock-model",
+          messages: [{ role: "user", content: "ping" }],
+          stream: true,
+        },
         (token) => tokens.push(token),
       );
 
@@ -485,7 +704,8 @@ Deno.test({
 });
 
 Deno.test({
-  name: "OpenAICompatibleTransport.stream throws explicit error on HTTP failure",
+  name:
+    "OpenAICompatibleTransport.stream throws explicit error on HTTP failure",
   permissions: { net: true },
   async fn() {
     const server = startLocalServer((_req) =>
@@ -497,7 +717,11 @@ Deno.test({
       await assertRejects(
         () =>
           transport.stream(
-            { model: "mock-model", messages: [{ role: "user", content: "ping" }], stream: true },
+            {
+              model: "mock-model",
+              messages: [{ role: "user", content: "ping" }],
+              stream: true,
+            },
             () => {},
           ),
         Error,

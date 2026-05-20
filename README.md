@@ -56,7 +56,7 @@ deno task start -- ./examples/example.pipeline.yaml
 From repo root:
 
 ```bash
-deno install -g -n datagen -A main.ts
+deno install -g -n datagen -A main.ts  --config ./deno.jsonc
 ```
 
 Then use it anywhere:
@@ -76,6 +76,8 @@ Then run:
 ```bash
 datagen your-workflow.pipeline.yaml
 ```
+
+NOTE: _append `-f` to the install command to force overwrite when upgrading from a previous version._
 
 ## Quick Start
 

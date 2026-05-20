@@ -1,7 +1,4 @@
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   ChatSession,
   type ChatTransport,
@@ -56,19 +53,113 @@ Deno.test("buildConversationRewritePrompt includes prior turns and current targe
 
   assertStringIncludes(prompt, "Rewrite Task:");
   assertStringIncludes(prompt, "Prior Conversation Turns:");
-  assertStringIncludes(prompt, '"from": "human"');
+  assertStringIncludes(prompt, "Turn 1:");
+  assertStringIncludes(prompt, "[human]: Hi");
   assertStringIncludes(prompt, "Current Target Turn:");
+  assertStringIncludes(prompt, "[gpt]: Hello");
   assertStringIncludes(prompt, "Rewrite Output Rules:");
-  assertStringIncludes(prompt, "Return only the full rewritten target turn text.");
-  assertStringIncludes(prompt, "Do not return JSON.");
-  assertStringIncludes(prompt, "Do not include any text before or after the rewritten turn.");
+  assertStringIncludes(
+    prompt,
+    "Return only the full rewritten target turn text.",
+  );
+  assertStringIncludes(
+    prompt,
+    "Do not include any text before or after the rewritten turn.",
+  );
   assertEquals(
-    prompt.indexOf("Prior Conversation Turns:") < prompt.indexOf("Current Target Turn:"),
+    prompt.indexOf("Prior Conversation Turns:") <
+      prompt.indexOf("Rewrite Task:"),
     true,
   );
   assertEquals(
-    prompt.indexOf("Current Target Turn:") < prompt.indexOf("Rewrite Task:"),
+    prompt.indexOf("Rewrite Output Rules:") <
+      prompt.indexOf("Current Target Turn:"),
     true,
+  );
+});
+
+Deno.test("buildConversationRewritePrompt includes rewrite rules and history", () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn",
+    history: "The user prefers British spelling.",
+    rules: {
+      include: ["Keep proper names unchanged"],
+      exclude: ["Do not add emojis"],
+    },
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+    mode: "record_transform",
+  };
+
+  const prompt = buildConversationRewritePrompt(
+    stage,
+    [{ from: "human", value: "Hi" }],
+    { from: "gpt", value: "Hello" },
+  );
+
+  assertStringIncludes(
+    prompt,
+    "Rules (include):\n- Keep proper names unchanged",
+  );
+  assertStringIncludes(prompt, "Rules (exclude):\n- Do not add emojis");
+  assertStringIncludes(prompt, "History:\nThe user prefers British spelling.");
+  assertEquals(prompt.includes("System:\n"), false);
+  assertEquals(
+    prompt.indexOf("Rules (include):") < prompt.indexOf("Rewrite Task:"),
+    true,
+  );
+  assertEquals(
+    prompt.indexOf("History:") < prompt.indexOf("Rewrite Task:"),
+    true,
+  );
+});
+
+Deno.test("rewriteConversationRecord sends stage system as a system message", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    system: "Use a dry editorial voice.",
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+  };
+
+  const result = await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Hello there" },
+      ],
+    },
+    stage,
+    makeSessionFactory(["Hello there, rewritten"], seenPayloads),
+  );
+
+  assertEquals(result.warnings, []);
+  assertEquals(seenPayloads[0].messages.map((message) => message.role), [
+    "system",
+    "user",
+    "user",
+  ]);
+  assertEquals(
+    seenPayloads[0].messages[0].content,
+    "Use a dry editorial voice.",
+  );
+  assertEquals(seenPayloads[0].messages[1].content, "Hi");
+  assertEquals(
+    seenPayloads[0].messages[seenPayloads[0].messages.length - 1].content
+      .includes("System:\n"),
+    false,
   );
 });
 
@@ -97,10 +188,64 @@ Deno.test("buildConversationRewritePrompt places retry feedback before the final
   const retryIndex = prompt.indexOf("Previous Attempt Failed:");
   const rulesIndex = prompt.indexOf("Rewrite Output Rules:");
   assertEquals(targetIndex >= 0, true);
-  assertEquals(taskIndex > targetIndex, true);
   assertEquals(retryIndex >= 0, true);
+  assertEquals(taskIndex > prompt.indexOf("Examples:"), true);
+  assertEquals(retryIndex > taskIndex, true);
   assertEquals(rulesIndex > retryIndex, true);
-  assertEquals(prompt.trimEnd().endsWith("- Preserve the target turn content while applying the requested rewrite."), true);
+  assertEquals(targetIndex > rulesIndex, true);
+  assertStringIncludes(
+    prompt.slice(rulesIndex, targetIndex),
+    "Rewrite Output Rules:",
+  );
+  assertEquals(prompt.trimEnd().endsWith("[gpt]: Hello"), true);
+});
+
+Deno.test("buildConversationRewritePrompt includes stage examples", () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn",
+    examples: [
+      {
+        input: 'She hesitated. "Fine."',
+        output:
+          'She hesitated.\n<think>I hate that this still matters.</think>\n"Fine."',
+      },
+    ],
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+    mode: "record_transform",
+  };
+
+  const prompt = buildConversationRewritePrompt(
+    stage,
+    [{ from: "human", value: "Hi" }],
+    { from: "gpt", value: "Hello" },
+  );
+
+  assertStringIncludes(prompt, "Examples:");
+  assertStringIncludes(prompt, "Example 1:");
+  assertStringIncludes(prompt, 'Input:\nShe hesitated. "Fine."');
+  assertStringIncludes(
+    prompt,
+    'Output:\nShe hesitated.\n<think>I hate that this still matters.</think>\n"Fine."',
+  );
+  assertEquals(
+    prompt.indexOf("Prior Conversation Turns:") < prompt.indexOf("Examples:"),
+    true,
+  );
+  assertEquals(
+    prompt.indexOf("Examples:") < prompt.indexOf("Rewrite Task:"),
+    true,
+  );
+  assertEquals(
+    prompt.indexOf("Rewrite Output Rules:") <
+      prompt.indexOf("Current Target Turn:"),
+    true,
+  );
 });
 
 Deno.test("rewriteConversationRecord rewrites only target turns and uses prior rewritten turns", async () => {
@@ -148,11 +293,80 @@ Deno.test("rewriteConversationRecord rewrites only target turns and uses prior r
     "<reasoning>Second</reasoning>\nMore details",
   );
 
-  const secondPrompt = seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
-    .content;
+  const secondPrompt =
+    seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
+      .content;
+  const secondPriorMessages = seenPayloads[1].messages.slice(0, -1);
+  assertEquals(
+    secondPriorMessages.map((message) => `${message.role}:${message.content}`),
+    [
+      "user:Hi",
+      "assistant:<reasoning>First</reasoning>\nHello there",
+      "user:Tell me more",
+    ],
+  );
   assertStringIncludes(
-    secondPrompt,
-    "<reasoning>First</reasoning>\\nHello there",
+    secondPriorMessages[1].content,
+    "<reasoning>First</reasoning>",
+  );
+  assertStringIncludes(secondPriorMessages[1].content, "Hello there");
+  assertStringIncludes(secondPrompt, "Current Target Turn:");
+  assertStringIncludes(secondPrompt, "[gpt]: More details");
+});
+
+Deno.test("rewriteConversationRecord traces raw outputs against matching multi-turn attempts", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+  };
+
+  const result = await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "User 1" },
+        { from: "gpt", value: "Assistant 1 original" },
+        { from: "human", value: "User 2" },
+        { from: "gpt", value: "Assistant 2 original" },
+        { from: "human", value: "User 3" },
+        { from: "gpt", value: "Assistant 3 original" },
+      ],
+    },
+    stage,
+    makeSessionFactory(
+      [
+        "Assistant 1 rewritten",
+        "Assistant 2 rewritten",
+        "Assistant 3 rewritten",
+      ],
+      seenPayloads,
+    ),
+  );
+
+  assertEquals(result.warnings, []);
+  assertEquals(result.traces.map((trace) => trace.turnIndex), [1, 3, 5]);
+  assertEquals(result.traces.map((trace) => trace.rawModelOutput), [
+    "Assistant 1 rewritten",
+    "Assistant 2 rewritten",
+    "Assistant 3 rewritten",
+  ]);
+  assertStringIncludes(
+    seenPayloads[2].messages
+      .slice(0, -1)
+      .map((message) => message.content)
+      .join("\n"),
+    "Assistant 2 rewritten",
+  );
+  assertEquals(
+    (result.record as any).conversations[5].value,
+    "Assistant 3 rewritten",
   );
 });
 
@@ -190,7 +404,10 @@ return turn
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello" },
         { from: "human", value: "Tell me more" },
-        { from: "gpt", value: "This answer is definitely too long to classify as short." },
+        {
+          from: "gpt",
+          value: "This answer is definitely too long to classify as short.",
+        },
       ],
     },
     stage,
@@ -218,6 +435,59 @@ return turn
       length_class: "long",
     },
   );
+});
+
+Deno.test("rewriteConversationRecord turnPreprocess inherits workflow-level lua runtime defaults", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    instructions:
+      "Rewrite only turns that preprocess successfully with stdlib access.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPreprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local turn = Datagen.clone(ctx.turn)
+turn.seed = table.concat({ "a", "b", "c" }, "|")
+turn.should_rewrite = true
+return turn
+`,
+      },
+      turnWhen: {
+        path: "should_rewrite",
+        equals: true,
+      },
+    },
+  };
+
+  const result = await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Hello" },
+      ],
+    },
+    stage,
+    makeSessionFactory(
+      ["<reasoning>Short</reasoning>\nHello"],
+      seenPayloads,
+    ),
+    undefined,
+    undefined,
+    {
+      openStandardLibs: true,
+    },
+  );
+
+  assertEquals(result.warnings, []);
+  assertEquals(seenPayloads.length, 1);
+  assertEquals((result.record as any).conversations[1].seed, "a|b|c");
 });
 
 Deno.test("rewriteConversationRecord supports any in turnWhen", async () => {
@@ -262,7 +532,10 @@ return turn
         { from: "human", value: "Continue" },
         { from: "gpt", value: "Some medium text" },
         { from: "human", value: "More" },
-        { from: "gpt", value: "This one is definitely much longer than twenty characters." },
+        {
+          from: "gpt",
+          value: "This one is definitely much longer than twenty characters.",
+        },
       ],
     },
     stage,
@@ -358,6 +631,79 @@ return turn
     from: "system",
     value: "Hello there",
   });
+});
+
+Deno.test("rewriteConversationRecord turnPostprocess can fix inline think blocks before validation", async () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    validate: {
+      rules: [{
+        path: "content",
+        kind: "regex",
+        pattern: "(?:^|\\n)<think>[\\s\\S]*?</think>(?=\\n|$)",
+      }],
+    },
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPostprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local turn = Datagen.clone(ctx.turn)
+local text = Datagen.get(turn, "value", "")
+local start_pos = text:find("<think>", 1, true)
+if not start_pos then
+  return turn
+end
+local end_pos = text:find("</think>", start_pos, true)
+if not end_pos then
+  return turn
+end
+local close_end = end_pos + #"</think>" - 1
+local before = text:sub(1, start_pos - 1)
+local think_block = text:sub(start_pos, close_end)
+local after = text:sub(close_end + 1)
+before = before:gsub("%s+$", "")
+after = after:gsub("^%s+", "")
+local parts = {}
+if before ~= "" then table.insert(parts, before) end
+table.insert(parts, think_block)
+if after ~= "" then table.insert(parts, after) end
+turn.value = table.concat(parts, "\\n")
+return turn
+`,
+        runtime: {
+          openStandardLibs: true,
+        },
+      },
+    },
+  };
+
+  const result = await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Hello there" },
+      ],
+    },
+    stage,
+    makeSessionFactory([
+      'Hello there <think>I should stay careful.</think> "Fine."',
+    ], []),
+  );
+
+  assertEquals(result.warnings, []);
+  assertEquals(result.traces.length, 1);
+  assertEquals(result.traces[0].success, true);
+  assertEquals(
+    (result.record as any).conversations[1].value,
+    'Hello there\n<think>I should stay careful.</think>\n"Fine."',
+  );
 });
 
 Deno.test("rewriteConversationRecord keeps original turn and emits warning on empty output", async () => {
@@ -551,17 +897,13 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
     (result.record as any).conversations[1].value,
     "<reasoning>ok</reasoning>\nHello there",
   );
-  const secondPrompt = seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
-    .content;
+  const secondPrompt =
+    seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
+      .content;
   assertStringIncludes(secondPrompt, "Previous Attempt Failed:");
-  assertStringIncludes(secondPrompt, "Failure Kind: validator_mismatch");
-  assertStringIncludes(secondPrompt, "Retry Status:");
+  assertStringIncludes(secondPrompt, "- Reason:");
   assertStringIncludes(secondPrompt, "Next Attempt: 2 of 2");
-  assertStringIncludes(
-    secondPrompt,
-    "This is the final retry. Prioritize satisfying the correction requirements exactly.",
-  );
-  assertStringIncludes(secondPrompt, "Hints:");
+  assertStringIncludes(secondPrompt, "Final Retry:");
   assertStringIncludes(
     secondPrompt,
     "Start with a <reasoning> block before the final answer.",
@@ -675,7 +1017,10 @@ Deno.test("rewriteConversationRecord retries repeated assistant content against 
     {
       conversations: [
         { from: "human", value: "Explain a hash map simply." },
-        { from: "gpt", value: "A hash map stores values by key for fast lookup." },
+        {
+          from: "gpt",
+          value: "A hash map stores values by key for fast lookup.",
+        },
         { from: "human", value: "When would I use one?" },
         { from: "gpt", value: "Use one when you need fast lookups by key." },
       ],
@@ -736,7 +1081,10 @@ Deno.test("rewriteConversationRecord can reject copy-through against original ta
   );
 
   assertEquals(result.warnings.length, 1);
-  assertEquals(result.warnings[0].kind, "validator_mismatch.max_similarity_to_ref");
+  assertEquals(
+    result.warnings[0].kind,
+    "validator_mismatch.max_similarity_to_ref",
+  );
   assertEquals(result.warnings[0].validatorName, "avoid_copy_through");
   assertEquals((result.record as any).conversations[1].value, "Hello there");
 });
@@ -779,7 +1127,10 @@ Deno.test("rewriteConversationRecord accepts reasoning-prefix rewrites with must
     ], []),
   );
   assertEquals(success.warnings.length, 0);
-  assertEquals((success.record as any).conversations[1].value, "<reasoning>Plan</reasoning> Hello there");
+  assertEquals(
+    (success.record as any).conversations[1].value,
+    "<reasoning>Plan</reasoning> Hello there",
+  );
 
   const retry = await rewriteConversationRecord(
     {
@@ -796,7 +1147,10 @@ Deno.test("rewriteConversationRecord accepts reasoning-prefix rewrites with must
   );
   assertEquals(retry.warnings.length, 0);
   assertEquals(retry.traces[0].failureKind, "validator_mismatch");
-  assertStringIncludes(retry.traces[0].validationIssues?.[0].message ?? "", "original_target_content");
+  assertStringIncludes(
+    retry.traces[0].validationIssues?.[0].message ?? "",
+    "original_target_content",
+  );
   assertStringIncludes(
     seenPayloads[1].messages[seenPayloads[1].messages.length - 1].content,
     "Value must differ from ref 'original_target_content'",
@@ -838,7 +1192,10 @@ Deno.test("rewriteConversationRecord scoped similarity ignores repeated reasonin
     {
       conversations: [
         { from: "human", value: "Explain a hash map simply." },
-        { from: "gpt", value: "A hash map stores values by key for fast lookup." },
+        {
+          from: "gpt",
+          value: "A hash map stores values by key for fast lookup.",
+        },
         { from: "human", value: "When would I use one?" },
         { from: "gpt", value: "Use one when you need fast lookups by key." },
       ],
@@ -909,10 +1266,26 @@ Deno.test("rewriteConversationRecord rejects wrong-topic rewrites that drift awa
   const result = await rewriteConversationRecord(
     {
       conversations: [
-        { from: "user", value: "Is it morally right to try to have a certain percentage of females on managerial positions?" },
-        { from: "assistant", value: "It is a complex ethical question with arguments about fairness and merit." },
-        { from: "user", value: "OK, does pineapple belong on a pizza? Relax and give me fun answer." },
-        { from: "assistant", value: "Pineapple on pizza is the chaos goblin of toppings, and whether it belongs depends on whether you like sweet crashing the cheese party." },
+        {
+          from: "user",
+          value:
+            "Is it morally right to try to have a certain percentage of females on managerial positions?",
+        },
+        {
+          from: "assistant",
+          value:
+            "It is a complex ethical question with arguments about fairness and merit.",
+        },
+        {
+          from: "user",
+          value:
+            "OK, does pineapple belong on a pizza? Relax and give me fun answer.",
+        },
+        {
+          from: "assistant",
+          value:
+            "Pineapple on pizza is the chaos goblin of toppings, and whether it belongs depends on whether you like sweet crashing the cheese party.",
+        },
       ],
     },
     stage,

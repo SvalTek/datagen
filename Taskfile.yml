@@ -1,0 +1,17 @@
+# https://taskfile.dev
+
+version: '3'
+
+vars:
+  GREETING: Hello, World!
+
+tasks:
+  default:
+    desc: Lists available tasks.
+    cmds:
+      - task --list-all
+    silent: true
+
+  install:
+    desc: Install Datagen globally from local repo source.
+    cmd: deno install -g -f -n datagen -A main.ts  --config ./deno.jsonc

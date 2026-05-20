@@ -12,6 +12,11 @@ export interface LuaStageWarning {
   message: string;
 }
 
+export interface LuaStageInfo {
+  kind: string;
+  message: string;
+}
+
 export interface LuaStageMetric {
   name: string;
   value: number;
@@ -54,6 +59,7 @@ export type ExecuteLuaStageResult =
     ok: true;
     output: unknown;
     warnings: LuaStageWarning[];
+    infos: LuaStageInfo[];
     metrics: LuaStageMetric[];
     notes: LuaStageNote[];
     debugEntries: LuaStageDebugEntry[];
@@ -69,6 +75,7 @@ export type ExecuteLuaStageResult =
     message: string;
     cause?: unknown;
     warnings: LuaStageWarning[];
+    infos: LuaStageInfo[];
     metrics: LuaStageMetric[];
     notes: LuaStageNote[];
     debugEntries: LuaStageDebugEntry[];
@@ -126,7 +133,11 @@ function validateSerializable(
     if (seen.has(value)) return `${path} contains a circular reference`;
     seen.add(value);
     for (let index = 0; index < value.length; index++) {
-      const issue = validateSerializable(value[index], `${path}[${index}]`, seen);
+      const issue = validateSerializable(
+        value[index],
+        `${path}[${index}]`,
+        seen,
+      );
       if (issue) return issue;
     }
     return null;
@@ -189,6 +200,10 @@ function toCompletionSettings(
     temperature: typeof options.temperature === "number"
       ? options.temperature
       : undefined,
+    num_ctx: typeof options.num_ctx === "number" ? options.num_ctx : undefined,
+    top_p: typeof options.top_p === "number" ? options.top_p : undefined,
+    top_k: typeof options.top_k === "number" ? options.top_k : undefined,
+    min_p: typeof options.min_p === "number" ? options.min_p : undefined,
     think: typeof options.think === "boolean" ? options.think : undefined,
     reasoning_mode: options.reasoning_mode === "off" ||
         options.reasoning_mode === "think" ||
@@ -241,6 +256,51 @@ function truncateText(
   if (text.length <= maxLen) return text;
   if (maxLen <= suffix.length) return suffix.slice(0, maxLen);
   return `${text.slice(0, maxLen - suffix.length)}${suffix}`;
+}
+
+function compileLuaRegex(
+  pattern: unknown,
+  flags: unknown,
+  helperName: string,
+  options: { global?: boolean } = {},
+): RegExp {
+  if (typeof pattern !== "string") {
+    throw new Error(`${helperName} requires a regex pattern string`);
+  }
+  const rawFlags = flags === undefined || flags === null ? "" : String(flags);
+  const allowedFlags = new Set(["d", "g", "i", "m", "s", "u", "v", "y"]);
+  const seenFlags = new Set<string>();
+  let normalizedFlags = "";
+  for (const flag of rawFlags) {
+    if (!allowedFlags.has(flag)) {
+      throw new Error(`${helperName} received invalid regex flag '${flag}'`);
+    }
+    if (seenFlags.has(flag)) continue;
+    seenFlags.add(flag);
+    normalizedFlags += flag;
+  }
+  if (options.global && !seenFlags.has("g")) {
+    normalizedFlags += "g";
+  }
+
+  try {
+    return new RegExp(pattern, normalizedFlags);
+  } catch (error) {
+    throw new Error(
+      `${helperName} received invalid regex: ${toErrorMessage(error)}`,
+    );
+  }
+}
+
+function regexMatchToObject(
+  match: RegExpExecArray,
+): Record<string, unknown> {
+  return {
+    value: match[0],
+    index: (match.index ?? 0) + 1,
+    captures: match.slice(1).map((value) => value ?? null),
+    groups: match.groups ? { ...match.groups } : {},
+  };
 }
 
 function deepMerge(a: unknown, b: unknown): unknown {
@@ -307,7 +367,8 @@ function resolveKeyOrFn(
 
 function valueType(value: unknown): string {
   if (value === null || value === undefined) return "nil";
-  if (Array.isArray(value) || typeof value === "object") return "table";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "object") return "table";
   if (typeof value === "string") return "string";
   if (typeof value === "number") return "number";
   if (typeof value === "boolean") return "boolean";
@@ -459,6 +520,7 @@ export async function executeLuaStage(
   input: ExecuteLuaStageInput,
 ): Promise<ExecuteLuaStageResult> {
   const warnings: LuaStageWarning[] = [];
+  const infos: LuaStageInfo[] = [];
   const metrics: LuaStageMetric[] = [];
   const notes: LuaStageNote[] = [];
   const debugEntries: LuaStageDebugEntry[] = [];
@@ -476,6 +538,7 @@ export async function executeLuaStage(
       message: `Failed to load lua script: ${toErrorMessage(error)}`,
       cause: error,
       warnings,
+      infos,
       metrics,
       notes,
       debugEntries,
@@ -563,7 +626,9 @@ export async function executeLuaStage(
           }
         }
       }
-      throw lastError instanceof Error ? lastError : new Error(String(lastError));
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(String(lastError));
     },
     generateObjectWithRetry: async (
       prompt: unknown,
@@ -588,7 +653,9 @@ export async function executeLuaStage(
           }
         }
       }
-      throw lastError instanceof Error ? lastError : new Error(String(lastError));
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(String(lastError));
     },
   };
 
@@ -596,6 +663,13 @@ export async function executeLuaStage(
     emitWarning: (kind: unknown, message: unknown) => {
       if (typeof kind !== "string" || !kind.trim()) return;
       warnings.push({
+        kind: kind.trim(),
+        message: typeof message === "string" ? message : String(message),
+      });
+    },
+    emitInfo: (kind: unknown, message: unknown) => {
+      if (typeof kind !== "string" || !kind.trim()) return;
+      infos.push({
         kind: kind.trim(),
         message: typeof message === "string" ? message : String(message),
       });
@@ -926,6 +1000,36 @@ export async function executeLuaStage(
         typeof maxLen === "number" ? maxLen : Number(maxLen),
         suffix === undefined ? "..." : String(suffix),
       ),
+    regexTest: (value: unknown, pattern: unknown, flags?: unknown) => {
+      const regex = compileLuaRegex(pattern, flags, "Datagen.regexTest");
+      return regex.test(String(value ?? ""));
+    },
+    regexMatch: (value: unknown, pattern: unknown, flags?: unknown) => {
+      const regex = compileLuaRegex(pattern, flags, "Datagen.regexMatch");
+      const match = regex.exec(String(value ?? ""));
+      return match ? regexMatchToObject(match) : undefined;
+    },
+    regexMatches: (value: unknown, pattern: unknown, flags?: unknown) => {
+      const regex = compileLuaRegex(pattern, flags, "Datagen.regexMatches", {
+        global: true,
+      });
+      return [...String(value ?? "").matchAll(regex)].map(regexMatchToObject);
+    },
+    regexReplace: (
+      value: unknown,
+      pattern: unknown,
+      replacement: unknown,
+      flags?: unknown,
+    ) => {
+      const regex = compileLuaRegex(pattern, flags, "Datagen.regexReplace", {
+        global: true,
+      });
+      return String(value ?? "").replace(regex, String(replacement ?? ""));
+    },
+    regexSplit: (value: unknown, pattern: unknown, flags?: unknown) => {
+      const regex = compileLuaRegex(pattern, flags, "Datagen.regexSplit");
+      return String(value ?? "").split(regex);
+    },
     textTemplate: (
       template: unknown,
       args?: unknown,
@@ -936,9 +1040,10 @@ export async function executeLuaStage(
       return renderTextTemplate(templateValue, argsValue, positional);
     },
     bullets: (list: unknown) =>
-      coerceList(list, "Datagen.bullets").map((item) => `- ${String(item)}`).join(
-        "\n",
-      ),
+      coerceList(list, "Datagen.bullets").map((item) => `- ${String(item)}`)
+        .join(
+          "\n",
+        ),
     numbered: (list: unknown) =>
       coerceList(list, "Datagen.numbered").map((item, index) =>
         `${index + 1}. ${String(item)}`
@@ -948,7 +1053,9 @@ export async function executeLuaStage(
       return `\`\`\`${language}\n${String(text ?? "")}\n\`\`\``;
     },
     prompt: (parts: unknown) =>
-      coerceList(parts, "Datagen.prompt").map((item) => String(item ?? "").trim())
+      coerceList(parts, "Datagen.prompt").map((item) =>
+        String(item ?? "").trim()
+      )
         .filter((item) => item.length > 0).join("\n\n"),
     LLM: llmBinding,
   };
@@ -1010,6 +1117,7 @@ return __datagen_stage_main(${LUA_STAGE_CONTEXT_GLOBAL})
         message:
           `Lua stage output must be JSON-serializable: ${serializableIssue}`,
         warnings,
+        infos,
         metrics,
         notes,
         debugEntries,
@@ -1029,6 +1137,7 @@ return __datagen_stage_main(${LUA_STAGE_CONTEXT_GLOBAL})
         }`,
         cause: error,
         warnings,
+        infos,
         metrics,
         notes,
         debugEntries,
@@ -1041,6 +1150,7 @@ return __datagen_stage_main(${LUA_STAGE_CONTEXT_GLOBAL})
       ok: true,
       output,
       warnings,
+      infos,
       metrics,
       notes,
       debugEntries,
@@ -1054,6 +1164,7 @@ return __datagen_stage_main(${LUA_STAGE_CONTEXT_GLOBAL})
       message: `Lua stage execution failed: ${toErrorMessage(error)}`,
       cause: error,
       warnings,
+      infos,
       metrics,
       notes,
       debugEntries,

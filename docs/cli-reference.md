@@ -47,11 +47,15 @@ Use these for hosted OpenAI-compatible providers such as OpenRouter.
 
 - `--max-tokens <number>`
 - `--temperature <number>`
+- `--num-ctx <number>`
+- `--top-p <number>`
+- `--top-k <number>`
+- `--min-p <number>`
 - `--parallelism <number>`
 
-These override workflow-level `maxTokens` and `temperature`. `--parallelism`
-sets a global worker cap for `iter` and `record_transform`. `--parallelism` must
-be an integer `>= 1`.
+These override workflow-level `maxTokens`, `temperature`, `numCtx`, `topP`,
+`topK`, and `minP`. `--parallelism` sets a global worker cap for `iter` and
+`record_transform`. `--parallelism` must be an integer `>= 1`.
 
 ### Output and Files
 

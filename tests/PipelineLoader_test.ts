@@ -1,8 +1,4 @@
-import {
-  assertEquals,
-  assertRejects,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   PipelineDocumentSchema,
   StageSchema,
@@ -542,6 +538,10 @@ httpReferer: https://example.com/datagen
 xTitle: Datagen
 maxTokens: 2048
 temperature: 1.25
+numCtx: 12288
+topP: 0.92
+topK: 50
+minP: 0.08
 outputDir: ./tests/outputs
 stages:
   - name: seed
@@ -569,6 +569,10 @@ stages:
   assertEquals(pipeline.xTitle, "Datagen");
   assertEquals(pipeline.maxTokens, 2048);
   assertEquals(pipeline.temperature, 1.25);
+  assertEquals(pipeline.numCtx, 12288);
+  assertEquals(pipeline.topP, 0.92);
+  assertEquals(pipeline.topK, 50);
+  assertEquals(pipeline.minP, 0.08);
   assertEquals(pipeline.outputDir, "./tests/outputs");
   assertEquals(pipeline.stages[1].reasoning, true);
   assertEquals(pipeline.stages.length, 2);
@@ -913,6 +917,7 @@ Deno.test({
       "./examples/05_lua_stage_flags.pipeline.yaml",
       "./examples/06_lua_file_transform.pipeline.yaml",
       "./examples/08_story_object_bridge.pipeline.yaml",
+      "./examples/09_lua_inline_think_postprocess.pipeline.yaml",
       "./tests/workflows/delegate-sample.pipeline.yaml",
     ];
 

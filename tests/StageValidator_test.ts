@@ -1,7 +1,4 @@
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { validateStageValue } from "../lib/StageValidator.ts";
 
 Deno.test("StageValidator supports comparison validators against paths", () => {
@@ -26,10 +23,36 @@ Deno.test("StageValidator supports comparison validators against paths", () => {
     original: "Hello world",
     rewritten: "  hello, world  ",
   }, {
-    rules: [{ path: "rewritten", kind: "not_equal_to_path", otherPath: "original" }],
+    rules: [{
+      path: "rewritten",
+      kind: "not_equal_to_path",
+      otherPath: "original",
+    }],
   });
   assertEquals(failure.success, false);
   assertEquals(failure.issues[0].kind, "not_equal_to_path");
+});
+
+Deno.test("StageValidator regex validators treat CRLF as line breaks", () => {
+  const value =
+    'Output: *She steadied herself.*\r\n\r\n<think>This is it.</think>\r\n\r\n"Hello."';
+
+  const result = validateStageValue({ content: value }, {
+    rules: [
+      {
+        path: "content",
+        kind: "regex",
+        pattern: "(?:^|\\n)<think>[\\s\\S]*?</think>(?=\\n|$)",
+      },
+      {
+        path: "content",
+        kind: "not_regex",
+        pattern: "[^\\n]<think>|</think>[^\\n]",
+      },
+    ],
+  });
+
+  assertEquals(result.success, true);
 });
 
 Deno.test("StageValidator supports must_change validators against paths and refs", () => {
@@ -168,7 +191,8 @@ Deno.test("StageValidator supports comparison validators against refs", () => {
 Deno.test("StageValidator supports minimum similarity validators against paths and refs", () => {
   const pathSuccess = validateStageValue({
     original: "Pineapple on pizza is a sweet-and-savory debate.",
-    rewritten: "Pineapple on pizza is a sweet and savory debate with loyal fans.",
+    rewritten:
+      "Pineapple on pizza is a sweet and savory debate with loyal fans.",
   }, {
     rules: [{
       path: "rewritten",
@@ -194,7 +218,10 @@ Deno.test("StageValidator supports minimum similarity validators against paths a
   assertEquals(pathFailure.issues[0].kind, "min_similarity_to_path");
 
   const refSuccess = validateStageValue(
-    { content: "<think>Keep it playful.</think> Pineapple on pizza is chaotic but fun." },
+    {
+      content:
+        "<think>Keep it playful.</think> Pineapple on pizza is chaotic but fun.",
+    },
     {
       rules: [{
         path: "content",
@@ -217,7 +244,10 @@ Deno.test("StageValidator supports minimum similarity validators against paths a
   assertEquals(refSuccess.success, true);
 
   const refFailure = validateStageValue(
-    { content: "<think>Be balanced.</think> Gender quotas in management are ethically complex." },
+    {
+      content:
+        "<think>Be balanced.</think> Gender quotas in management are ethically complex.",
+    },
     {
       rules: [{
         path: "content",
@@ -315,7 +345,10 @@ Deno.test("StageValidator detailed similarity still rejects unrelated content", 
 
 Deno.test("StageValidator scoped detailed similarity applies scope before comparison", () => {
   const detailed = validateStageValue(
-    { content: "<think>private</think> You have fifteen minutes before the link expires." },
+    {
+      content:
+        "<think>private</think> You have fifteen minutes before the link expires.",
+    },
     {
       rules: [{
         path: "content",
@@ -515,7 +548,7 @@ Deno.test("StageValidator supports regex and invalid regex normalization", () =>
   assertEquals(invalid.issues[0].kind, "invalid_regex_pattern");
 
   const forbidden = validateStageValue(
-    { content: "<think>scratch</think>{\"content\":\"answer\"}" },
+    { content: '<think>scratch</think>{"content":"answer"}' },
     {
       rules: [{
         path: "content",
@@ -528,7 +561,7 @@ Deno.test("StageValidator supports regex and invalid regex normalization", () =>
   assertEquals(forbidden.issues[0].kind, "not_regex");
 
   const allowed = validateStageValue(
-    { content: "{\"content\":\"<think>scratch</think> answer\"}" },
+    { content: '{"content":"<think>scratch</think> answer"}' },
     {
       rules: [{
         path: "content",

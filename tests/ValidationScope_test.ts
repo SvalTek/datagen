@@ -1,4 +1,4 @@
-import { assertEquals } from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals } from "@std/assert";
 import { applyValidationScope } from "../lib/ValidationScope.ts";
 
 Deno.test("ValidationScope includePattern extracts and concatenates matches", () => {

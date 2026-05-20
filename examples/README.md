@@ -50,6 +50,10 @@ These examples are designed to be copyable and educational.
   - prose -> constrained object -> prose round-trip
   - Lua stage selects one structured action and synthesizes a bridge user turn
   - final Lua stage collapses generation mechanics into a clean conversation record
+- `09_lua_inline_think_postprocess.pipeline.yaml`
+  - `conversation_rewrite` with file-backed `turnPostprocess`
+  - demonstrates robust inline `<think>` normalization in a real rewrite workflow
+  - includes fixture input under `examples/data/09_inline_think_postprocess_fixture.jsonl`
 
 ## Run
 

@@ -74,6 +74,7 @@ export interface StageExecutionTrace {
   };
   luaScriptSnapshot?: string;
   luaScriptPath?: string;
+  luaInfos?: Array<{ kind: string; message: string }>;
   luaMetrics?: Array<{ name: string; value: number }>;
   luaNotes?: Array<{ kind: string; value: unknown }>;
   luaDebugEntries?: Array<{ label: string; value: unknown }>;
@@ -94,11 +95,24 @@ export interface StageExecutionWarning {
   validatorName?: string;
 }
 
+export interface StageExecutionInfo {
+  repeatIndex?: number;
+  stageIdentifier: string;
+  stageIndex: number;
+  recordIndex?: number;
+  turnIndex?: number;
+  attempt?: number;
+  maxAttempts?: number;
+  kind: string;
+  message: string;
+}
+
 export interface StageExecutionResult {
   ok: boolean;
   traces: StageExecutionTrace[];
   outputsByStage: Record<string, unknown>;
   warnings: StageExecutionWarning[];
+  infos?: StageExecutionInfo[];
   stageMeta?: Record<string, {
     sampleCount: number;
     successCount: number;
@@ -157,6 +171,7 @@ export interface StageExecutionEngineConfig {
   progress?: {
     onProgress?: (event: StageExecutionProgressEvent) => void;
     onWarning?: (warning: StageExecutionWarning) => void;
+    onInfo?: (info: StageExecutionInfo) => void;
   };
   runDelegatedWorkflow?: (
     request: DelegatedWorkflowRequest,
@@ -353,10 +368,6 @@ export function buildStagePrompt(
 ): string {
   const sections: string[] = [];
 
-  if (stage.system?.trim()) {
-    sections.push(`System:\n${stage.system.trim()}`);
-  }
-
   sections.push(`Instructions:\n${stage.instructions.trim()}`);
 
   if (stage.rules?.include?.length) {
@@ -426,6 +437,7 @@ export class StageExecutionEngine {
   private readonly luaRuntimeDefaults?: LuaRuntimeOptionsInput;
   private readonly onProgress?: (event: StageExecutionProgressEvent) => void;
   private readonly onWarning?: (warning: StageExecutionWarning) => void;
+  private readonly onInfo?: (info: StageExecutionInfo) => void;
   private readonly runDelegatedWorkflow?: (
     request: DelegatedWorkflowRequest,
   ) => Promise<DelegatedWorkflowResult>;
@@ -438,6 +450,7 @@ export class StageExecutionEngine {
     this.globalParallelism = normalizeParallelism(config.globalParallelism);
     this.onProgress = config.progress?.onProgress;
     this.onWarning = config.progress?.onWarning;
+    this.onInfo = config.progress?.onInfo;
     this.runDelegatedWorkflow = config.runDelegatedWorkflow;
   }
 
@@ -456,6 +469,17 @@ export class StageExecutionEngine {
     }
   }
 
+  private appendInfos(
+    infos: StageExecutionInfo[],
+    ...newInfos: StageExecutionInfo[]
+  ): void {
+    if (newInfos.length === 0) return;
+    infos.push(...newInfos);
+    for (const info of newInfos) {
+      this.onInfo?.(info);
+    }
+  }
+
   private resolveStageParallelism(stage: StageInput): number {
     const stageParallelism = normalizeParallelism(stage.parallelism);
     return Math.max(1, Math.min(stageParallelism, this.globalParallelism));
@@ -471,6 +495,7 @@ export class StageExecutionEngine {
     total: number,
     concurrency: number,
     worker: (index: number) => Promise<T>,
+    onCompleted?: (index: number, result: T) => void | Promise<void>,
   ): Promise<T[]> {
     const results = new Array<T>(total);
     let nextIndex = 0;
@@ -484,7 +509,11 @@ export class StageExecutionEngine {
         if (current >= total) return;
 
         try {
-          results[current] = await worker(current);
+          const result = await worker(current);
+          results[current] = result;
+          if (onCompleted) {
+            await onCompleted(current, result);
+          }
         } catch (error) {
           firstError = error;
           return;
@@ -540,6 +569,9 @@ export class StageExecutionEngine {
     let rawModelOutput: string | undefined;
     let parsedJsonOutput: unknown;
     const stageSession = this.createIsolatedStageSession();
+    if (stage.system?.trim()) {
+      stageSession.setSystemMessage(stage.system.trim());
+    }
 
     if (stage.constrain) {
       let constrainSchema;
@@ -859,6 +891,7 @@ export class StageExecutionEngine {
         failureKind: run.error.kind as RetryFailureKind,
         reason: run.error.message,
         validationIssues: run.trace.validationIssues,
+        previousOutput: run.trace.rawModelOutput,
       });
     }
 
@@ -875,6 +908,7 @@ export class StageExecutionEngine {
     const traces: StageExecutionTrace[] = [];
     const outputsByStage: Record<string, unknown> = {};
     const warnings: StageExecutionWarning[] = [];
+    const infos: StageExecutionInfo[] = [];
     const stageStatuses: Record<string, "executed" | "skipped" | "blocked"> =
       {};
     const priorStageOutputs: Array<
@@ -1175,6 +1209,15 @@ export class StageExecutionEngine {
           };
         }
 
+        this.emitProgress({
+          stageIdentifier: identifier,
+          stageIndex: index,
+          mode: "workflow_delegate",
+          current: 0,
+          total: 1,
+          warningsSoFar: warnings.length,
+        });
+
         const delegated = await this.runDelegatedWorkflow({
           stageIdentifier: identifier,
           stageIndex: index,
@@ -1196,6 +1239,14 @@ export class StageExecutionEngine {
           ...delegated.result.warnings.map((warning) => ({
             ...warning,
             stageIdentifier: `${identifier}::${warning.stageIdentifier}`,
+            stageIndex: index,
+          })),
+        );
+        this.appendInfos(
+          infos,
+          ...(delegated.result.infos ?? []).map((info) => ({
+            ...info,
+            stageIdentifier: `${identifier}::${info.stageIdentifier}`,
             stageIndex: index,
           })),
         );
@@ -1495,7 +1546,11 @@ export class StageExecutionEngine {
               think: stage.reasoning ?? false,
               ...options,
             };
-            return await this.chatSession.send(prompt, resolvedOptions);
+            const session = this.createIsolatedStageSession();
+            if (stage.system?.trim()) {
+              session.setSystemMessage(stage.system.trim());
+            }
+            return await session.send(prompt, resolvedOptions);
           },
         });
 
@@ -1510,8 +1565,20 @@ export class StageExecutionEngine {
             })),
           );
         }
+        if (run.infos.length > 0) {
+          this.appendInfos(
+            infos,
+            ...run.infos.map((info) => ({
+              stageIdentifier: identifier,
+              stageIndex: index,
+              kind: info.kind,
+              message: info.message,
+            })),
+          );
+        }
 
         const luaTelemetry = {
+          luaInfos: run.infos.length > 0 ? run.infos : undefined,
           luaMetrics: run.metrics.length > 0 ? run.metrics : undefined,
           luaNotes: run.notes.length > 0 ? run.notes : undefined,
           luaDebugEntries: run.debugEntries.length > 0
@@ -1862,6 +1929,18 @@ export class StageExecutionEngine {
         }
 
         const transformedRecords: unknown[] = new Array(sourceRecords.length);
+        const progressState = {
+          completed: 0,
+          warningsSoFar: 0,
+        };
+        this.emitProgress({
+          stageIdentifier: identifier,
+          stageIndex: index,
+          mode: "record_transform",
+          current: 0,
+          total: sourceRecords.length,
+          warningsSoFar: warnings.length,
+        });
         const perRecord = await this.runWithConcurrency(
           sourceRecords.length,
           this.resolveStageParallelism(stage),
@@ -1880,6 +1959,7 @@ export class StageExecutionEngine {
                 () => this.chatSession.fork(),
                 this.completionOptions,
                 this.workflowPath,
+                this.luaRuntimeDefaults,
               );
               const recordValidationResult = validateStageValue(
                 rewriteResult.record,
@@ -1893,6 +1973,38 @@ export class StageExecutionEngine {
                 inputContextSnapshot,
                 rewriteResult,
                 recordValidationResult,
+                rewriteWarnings: rewriteResult.warnings.map((
+                  warning: ConversationRewriteWarning,
+                ) => ({
+                  stageIdentifier: identifier,
+                  stageIndex: index,
+                  recordIndex,
+                  turnIndex: warning.turnIndex,
+                  attempt: warning.attempt,
+                  maxAttempts: warning.maxAttempts,
+                  kind: warning.kind,
+                  message: warning.message,
+                  validatorName: warning.validatorName,
+                })),
+                rewriteInfos: rewriteResult.infos.map((info) => ({
+                  stageIdentifier: identifier,
+                  stageIndex: index,
+                  recordIndex,
+                  turnIndex: info.turnIndex,
+                  attempt: info.attempt,
+                  maxAttempts: info.maxAttempts,
+                  kind: info.kind,
+                  message: info.message,
+                })),
+                validationWarnings: !recordValidationResult.success &&
+                    (stage.validate?.onFailure ?? "fail") !== "fail"
+                  ? recordValidationResult.issues.map((issue) => ({
+                    stageIdentifier: identifier,
+                    stageIndex: index,
+                    recordIndex,
+                    ...toValidatorWarning(issue),
+                  }))
+                  : [],
               };
             } catch (error) {
               return {
@@ -1902,6 +2014,35 @@ export class StageExecutionEngine {
                 error,
               };
             }
+          },
+          async (_recordIndex, item) => {
+            progressState.completed++;
+
+            if (item.ok) {
+              const liveWarnings = item.rewriteWarnings.filter((warning) =>
+                warning.kind !== "model_call_failed" ||
+                !isAuthorizationFailure(warning.message)
+              );
+              this.appendWarnings(
+                warnings,
+                ...liveWarnings,
+                ...item.validationWarnings,
+              );
+              this.appendInfos(
+                infos,
+                ...item.rewriteInfos,
+              );
+              progressState.warningsSoFar = warnings.length;
+            }
+
+            this.emitProgress({
+              stageIdentifier: identifier,
+              stageIndex: index,
+              mode: "record_transform",
+              current: progressState.completed,
+              total: sourceRecords.length,
+              warningsSoFar: progressState.warningsSoFar,
+            });
           },
         );
 
@@ -2006,27 +2147,22 @@ export class StageExecutionEngine {
             success: true,
           });
 
-          this.appendWarnings(
-            warnings,
-            ...rewriteResult.warnings.map((
-              warning: ConversationRewriteWarning,
-            ) => ({
-              stageIdentifier: identifier,
-              stageIndex: index,
-              recordIndex,
-              turnIndex: warning.turnIndex,
-              attempt: warning.attempt,
-              maxAttempts: warning.maxAttempts,
-              kind: warning.kind,
-              message: warning.message,
-              validatorName: warning.validatorName,
-            })),
-          );
           const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
             warning.kind === "model_call_failed" &&
             isAuthorizationFailure(warning.message)
           );
           if (fatalRewriteWarning) {
+            this.appendWarnings(warnings, {
+              stageIdentifier: identifier,
+              stageIndex: index,
+              recordIndex,
+              turnIndex: fatalRewriteWarning.turnIndex,
+              attempt: fatalRewriteWarning.attempt,
+              maxAttempts: fatalRewriteWarning.maxAttempts,
+              kind: fatalRewriteWarning.kind,
+              message: fatalRewriteWarning.message,
+              validatorName: fatalRewriteWarning.validatorName,
+            });
             const executionError: StageExecutionError = {
               kind: "model_call_failed",
               stageIdentifier: identifier,
@@ -2059,25 +2195,6 @@ export class StageExecutionEngine {
               },
             };
           }
-          if (!recordValidationResult.success) {
-            this.appendWarnings(
-              warnings,
-              ...recordValidationResult.issues.map((issue) => ({
-                stageIdentifier: identifier,
-                stageIndex: index,
-                recordIndex,
-                ...toValidatorWarning(issue),
-              })),
-            );
-          }
-          this.emitProgress({
-            stageIdentifier: identifier,
-            stageIndex: index,
-            mode: "record_transform",
-            current: recordIndex + 1,
-            total: sourceRecords.length,
-            warningsSoFar: warnings.length,
-          });
         }
 
         traces.push(...recordLevelTraces);
@@ -2203,6 +2320,14 @@ export class StageExecutionEngine {
         !Array.isArray(entry.output)
       );
       const completedState = { count: 0 };
+      this.emitProgress({
+        stageIdentifier: identifier,
+        stageIndex: index,
+        mode: "iter",
+        current: 0,
+        total: previousOutput.length,
+        warningsSoFar: warnings.length,
+      });
       const iterRuns = await this.runWithConcurrency(
         previousOutput.length,
         this.resolveStageParallelism(stage),
@@ -2295,6 +2420,7 @@ export class StageExecutionEngine {
       traces,
       outputsByStage,
       warnings,
+      infos,
       stageStatuses,
       dependencyGraph,
     };

@@ -10,12 +10,18 @@ import {
   type ChatSessionDebugHooks,
   type CompletionSettings,
 } from "./ChatSession.ts";
-import { loadInputDataset, streamInputDataset } from "./InputDatasetLoader.ts";
+import {
+  countInputDatasetRecords,
+  loadInputDataset,
+  streamInputDataset,
+} from "./InputDatasetLoader.ts";
 import { rewriteConversationRecord } from "./ConversationRewrite.ts";
 import { validateStageValue } from "./StageValidator.ts";
-import type { PipelineProvider } from "../structures/TaskSchema.ts";
-import type { StageInput } from "../structures/TaskSchema.ts";
-import { getValueAtPath } from "./ObjectPath.ts";
+import type {
+  PipelineDocument,
+  PipelineProvider,
+  StageInput,
+} from "../structures/TaskSchema.ts";
 import type { CliReporter } from "./CliReporter.ts";
 
 export interface WorkflowRunOverrides {
@@ -262,6 +268,7 @@ async function writeRunCheckpoint(
 
 async function runStreamingRecordTransform(
   input: {
+    pipeline: PipelineDocument;
     stage: StageInput;
     stageIdentifier: string;
     stageIndex: number;
@@ -278,9 +285,11 @@ async function runStreamingRecordTransform(
     resolvedPipelinePath: string;
     inputPath?: string;
     writeArtifacts: boolean;
+    totalRecords?: number;
   },
 ): Promise<StageExecutionResult & { processedCount: number }> {
   const warnings: StageExecutionResult["warnings"] = [];
+  const infos: StageExecutionResult["infos"] = [];
   const traces: StageExecutionResult["traces"] = [];
   const outputsByStage: StageExecutionResult["outputsByStage"] = {};
   const stageStatuses: StageExecutionResult["stageStatuses"] = {
@@ -295,6 +304,14 @@ async function runStreamingRecordTransform(
   }
 
   let processedCount = 0;
+  input.reporter?.onProgress({
+    stageIdentifier: input.stageIdentifier,
+    stageIndex: input.stageIndex,
+    mode: "record_transform",
+    current: 0,
+    total: input.totalRecords,
+    warningsSoFar: warnings.length,
+  });
   for await (const record of input.inputRecords) {
     const recordIndex = processedCount;
     const inputContextSnapshot = {
@@ -310,6 +327,7 @@ async function runStreamingRecordTransform(
       () => input.chatSession.fork(),
       input.completionOptions,
       input.pipelinePath,
+      input.pipeline.luaRuntime,
     );
 
     const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
@@ -339,6 +357,7 @@ async function runStreamingRecordTransform(
         traces,
         outputsByStage,
         warnings,
+        infos,
         stageStatuses,
         dependencyGraph,
         failedStage: {
@@ -385,6 +404,7 @@ async function runStreamingRecordTransform(
         traces,
         outputsByStage,
         warnings,
+        infos,
         stageStatuses,
         dependencyGraph,
         failedStage: {
@@ -436,6 +456,26 @@ async function runStreamingRecordTransform(
       );
     }
 
+    infos.push(
+      ...rewriteResult.infos.map((info) => ({
+        stageIdentifier: input.stageIdentifier,
+        stageIndex: input.stageIndex,
+        recordIndex,
+        turnIndex: info.turnIndex,
+        attempt: info.attempt,
+        maxAttempts: info.maxAttempts,
+        kind: info.kind,
+        message: info.message,
+      })),
+    );
+    for (
+      const info of infos.slice(
+        Math.max(0, infos.length - rewriteResult.infos.length),
+      )
+    ) {
+      input.reporter?.onInfo(info);
+    }
+
     if (input.writeArtifacts) {
       await Deno.writeTextFile(
         input.outputJsonlPath,
@@ -450,6 +490,7 @@ async function runStreamingRecordTransform(
       stageIndex: input.stageIndex,
       mode: "record_transform",
       current: processedCount,
+      total: input.totalRecords,
       warningsSoFar: warnings.length,
     });
 
@@ -491,6 +532,7 @@ async function runStreamingRecordTransform(
     traces,
     outputsByStage,
     warnings,
+    infos,
     stageStatuses,
     dependencyGraph,
     processedCount,
@@ -567,12 +609,17 @@ function resolveTraceStageKey(
 }
 
 function buildTraceSampleKey(
-  trace: Pick<StageExecutionResult["traces"][number], "stageIdentifier" | "repeatIndex">,
+  trace: Pick<
+    StageExecutionResult["traces"][number],
+    "stageIdentifier" | "repeatIndex"
+  >,
 ): string {
   return `${trace.repeatIndex ?? 0}::${trace.stageIdentifier}`;
 }
 
-function buildStageMeta(result: StageExecutionResult): NonNullable<StageExecutionResult["stageMeta"]> {
+function buildStageMeta(
+  result: StageExecutionResult,
+): NonNullable<StageExecutionResult["stageMeta"]> {
   const knownStageKeys = new Set<string>([
     ...Object.keys(result.stageStatuses),
     ...Object.keys(result.dependencyGraph),
@@ -602,7 +649,10 @@ function buildStageMeta(result: StageExecutionResult): NonNullable<StageExecutio
     ensure(stageKey);
   }
 
-  const finalTraceBySampleKey = new Map<string, StageExecutionResult["traces"][number]>();
+  const finalTraceBySampleKey = new Map<
+    string,
+    StageExecutionResult["traces"][number]
+  >();
   for (const trace of result.traces) {
     if (trace.stageStatus === "blocked" || trace.stageStatus === "skipped") {
       continue;
@@ -611,7 +661,10 @@ function buildStageMeta(result: StageExecutionResult): NonNullable<StageExecutio
   }
 
   for (const trace of finalTraceBySampleKey.values()) {
-    const stageKey = resolveTraceStageKey(trace.stageIdentifier, knownStageKeys);
+    const stageKey = resolveTraceStageKey(
+      trace.stageIdentifier,
+      knownStageKeys,
+    );
     const entry = ensure(stageKey);
     entry.sampleCount += 1;
     if (trace.success) {
@@ -704,12 +757,17 @@ export async function executeWorkflowFile(
     canUseStreamingRecordTransform(pipeline.stages);
   const repeatCount = pipeline.repeat ?? 1;
   if (shouldUseStreamingPath && repeatCount > 1) {
-    throw new Error("pipeline.repeat > 1 is not supported for streaming workflows");
+    throw new Error(
+      "pipeline.repeat > 1 is not supported for streaming workflows",
+    );
   }
   const loadedInput = shouldUseStreamingPath
     ? undefined
     : effectiveInput
     ? await loadInputDataset(effectiveInput)
+    : undefined;
+  const streamingInputRecordCount = shouldUseStreamingPath && effectiveInput
+    ? await countInputDatasetRecords(effectiveInput)
     : undefined;
 
   const model = input.overrides.model ?? pipeline.model ??
@@ -789,11 +847,20 @@ export async function executeWorkflowFile(
           pipeline.maxTokens,
         temperature: input.overrides.completionOptions?.temperature ??
           pipeline.temperature,
+        num_ctx: input.overrides.completionOptions?.num_ctx ??
+          pipeline.numCtx,
+        top_p: input.overrides.completionOptions?.top_p ??
+          pipeline.topP,
+        top_k: input.overrides.completionOptions?.top_k ??
+          pipeline.topK,
+        min_p: input.overrides.completionOptions?.min_p ??
+          pipeline.minP,
         reasoning_mode: pipeline.reasoningMode ?? "off",
       },
       progress: {
         onProgress: (event) => input.reporter?.onProgress(event),
         onWarning: (warning) => input.reporter?.onWarning(warning),
+        onInfo: (info) => input.reporter?.onInfo(info),
       },
       runDelegatedWorkflow: async (request) => {
         const baseDir = resolvedWorkflowPath.replace(/[\\/][^\\/]+$/, "");
@@ -836,10 +903,10 @@ export async function executeWorkflowFile(
         const childRun = await executeWorkflowFile({
           pipelinePath: resolvedChildPath,
           overrides: childOverrides,
-          initialContext:
-            (request.delegate.inputAs ?? "initial_context") === "initial_context"
-              ? request.mappedInput
-              : undefined,
+          initialContext: (request.delegate.inputAs ?? "initial_context") ===
+              "initial_context"
+            ? request.mappedInput
+            : undefined,
           pipelineInputRecordsOverride:
             (request.delegate.inputAs ?? "initial_context") === "pipeline_input"
               ? request.mappedInput as unknown[]
@@ -880,7 +947,7 @@ export async function executeWorkflowFile(
     provider,
     endpoint,
     inputPath: effectiveInput?.path,
-    inputRecordCount: loadedInput?.records.length,
+    inputRecordCount: streamingInputRecordCount ?? loadedInput?.records.length,
     outputJsonlPath,
     stageCount: pipeline.stages.length,
     firstStageMode: pipeline.stages[0]?.mode ?? "batch",
@@ -890,6 +957,7 @@ export async function executeWorkflowFile(
     `${normalizedOutputDir}/${taskName}.checkpoint.json`;
   const result = shouldUseStreamingPath
     ? await runStreamingRecordTransform({
+      pipeline,
       stage: pipeline.stages[0],
       stageIdentifier: stageIdentifier(pipeline.stages[0], 0),
       stageIndex: 0,
@@ -900,6 +968,14 @@ export async function executeWorkflowFile(
           pipeline.maxTokens,
         temperature: input.overrides.completionOptions?.temperature ??
           pipeline.temperature,
+        num_ctx: input.overrides.completionOptions?.num_ctx ??
+          pipeline.numCtx,
+        top_p: input.overrides.completionOptions?.top_p ??
+          pipeline.topP,
+        top_k: input.overrides.completionOptions?.top_k ??
+          pipeline.topK,
+        min_p: input.overrides.completionOptions?.min_p ??
+          pipeline.minP,
         reasoning_mode: pipeline.reasoningMode ?? "off",
       },
       reporter: input.reporter,
@@ -914,6 +990,7 @@ export async function executeWorkflowFile(
       resolvedPipelinePath: resolvedWorkflowPath,
       inputPath: effectiveInput?.path,
       writeArtifacts,
+      totalRecords: streamingInputRecordCount,
     })
     : await (async () => {
       if (repeatCount <= 1) {
@@ -926,6 +1003,7 @@ export async function executeWorkflowFile(
 
       const aggregatedOutputsByStage: Record<string, unknown[]> = {};
       const aggregatedWarnings: StageExecutionResult["warnings"] = [];
+      const aggregatedInfos: NonNullable<StageExecutionResult["infos"]> = [];
       const aggregatedTraces: StageExecutionResult["traces"] = [];
       let lastIterationResult: StageExecutionResult | undefined;
 
@@ -949,8 +1027,18 @@ export async function executeWorkflowFile(
             repeatIndex: repeatIndex + 1,
           })),
         );
+        aggregatedInfos.push(
+          ...(iterationResult.infos ?? []).map((info) => ({
+            ...info,
+            repeatIndex: repeatIndex + 1,
+          })),
+        );
 
-        for (const [stageKey, stageOutput] of Object.entries(iterationResult.outputsByStage)) {
+        for (
+          const [stageKey, stageOutput] of Object.entries(
+            iterationResult.outputsByStage,
+          )
+        ) {
           (aggregatedOutputsByStage[stageKey] ??= []).push(stageOutput);
         }
 
@@ -961,6 +1049,7 @@ export async function executeWorkflowFile(
             traces: aggregatedTraces,
             outputsByStage: aggregatedOutputsByStage,
             warnings: aggregatedWarnings,
+            infos: aggregatedInfos,
             stageStatuses: iterationResult.stageStatuses,
             dependencyGraph: iterationResult.dependencyGraph,
             failedStage: iterationResult.failedStage
@@ -978,6 +1067,7 @@ export async function executeWorkflowFile(
         traces: aggregatedTraces,
         outputsByStage: aggregatedOutputsByStage,
         warnings: aggregatedWarnings,
+        infos: aggregatedInfos,
         stageStatuses: lastIterationResult?.stageStatuses ?? {},
         dependencyGraph: lastIterationResult?.dependencyGraph ?? {},
       } satisfies StageExecutionResult;
@@ -1012,8 +1102,7 @@ export async function executeWorkflowFile(
     inputPath: effectiveInput?.path,
     inputFormat: loadedInput?.format,
     inputRecordCount: shouldUseStreamingPath
-      ? (result as StageExecutionResult & { processedCount?: number })
-        .processedCount
+      ? streamingInputRecordCount
       : loadedInput?.records.length,
     outputJsonlPath,
     repeatCount,

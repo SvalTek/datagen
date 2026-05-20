@@ -1,8 +1,10 @@
-import { jsonrepair } from "npm:jsonrepair";
+import { jsonrepair } from "jsonrepair";
 
 function stripMarkdownFences(rawModelOutput: string): string {
   const trimmed = rawModelOutput.trim();
-  const embeddedFencedMatches = trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi);
+  const embeddedFencedMatches = trimmed.matchAll(
+    /```(?:json)?\s*([\s\S]*?)\s*```/gi,
+  );
   for (const match of embeddedFencedMatches) {
     const candidate = match[1]?.trim();
     if (candidate?.startsWith("{") || candidate?.startsWith("[")) {
@@ -59,14 +61,14 @@ function findBalancedJsonSubstring(input: string): string | undefined {
         continue;
       }
 
-      if (char === "\"") {
+      if (char === '"') {
         inString = false;
       }
 
       continue;
     }
 
-    if (char === "\"") {
+    if (char === '"') {
       inString = true;
       continue;
     }
@@ -88,7 +90,8 @@ function findBalancedJsonSubstring(input: string): string | undefined {
 }
 
 function mergeConcatenatedJsonStrings(input: string): string {
-  const concatenatedStringPattern = /"((?:\\.|[^"\\])*)"\s*\+\s*"((?:\\.|[^"\\])*)"/g;
+  const concatenatedStringPattern =
+    /"((?:\\.|[^"\\])*)"\s*\+\s*"((?:\\.|[^"\\])*)"/g;
   let current = input;
 
   while (true) {
@@ -113,7 +116,7 @@ function mergeConcatenatedJsonStrings(input: string): string {
 
 function findLastUnescapedQuote(input: string, beforeIndex: number): number {
   for (let index = beforeIndex; index >= 0; index--) {
-    if (input[index] !== "\"") continue;
+    if (input[index] !== '"') continue;
 
     let backslashCount = 0;
     for (let scan = index - 1; scan >= 0 && input[scan] === "\\"; scan--) {
@@ -165,7 +168,9 @@ function repairTrailingMultilineStringField(
 
   try {
     const decodedValue = JSON.parse(
-      `"${escapeRawControlCharsForJsonString(trimmed.slice(valueStart, valueEnd))}"`,
+      `"${
+        escapeRawControlCharsForJsonString(trimmed.slice(valueStart, valueEnd))
+      }"`,
     ) as string;
     return trimmed.slice(0, valueStart) + JSON.stringify(decodedValue) +
       trimmed.slice(valueEnd + 1);
@@ -187,7 +192,9 @@ function collectMultilineStringRepairs(candidate: string): string[] {
   return [...repairs];
 }
 
-function tryParseSimpleRewriteObject(candidate: string): Record<string, unknown> | undefined {
+function tryParseSimpleRewriteObject(
+  candidate: string,
+): Record<string, unknown> | undefined {
   const trimmed = candidate.trim();
   const match =
     /^\{\s*(?:"from"\s*:\s*"((?:\\.|[^"\\])*)"\s*,\s*)?"(content|value)"\s*:\s*"([\s\S]*)"\s*\}$/s

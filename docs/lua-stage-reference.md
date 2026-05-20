@@ -102,6 +102,15 @@ local ctx = ...
 - `stageIdentifier`
 - `stageIndex`
 
+Additional fields may be present for specialized runtime contexts such as
+`conversation_rewrite` turn hooks:
+
+- `record`
+- `turn`
+- `turnIndex`
+- `priorTurns`
+- `transform`
+
 Context field details:
 
 - `initialContext`
@@ -117,6 +126,17 @@ Context field details:
   - current stage key string
 - `stageIndex`
   - zero-based stage index in execution order
+- `record`
+  - current record when Lua is running as a record-scoped helper
+- `turn`
+  - current conversation turn object when Lua is running as a
+    `conversation_rewrite` turn hook
+- `turnIndex`
+  - zero-based target turn index within the current conversation
+- `priorTurns`
+  - array of turns before the current target turn
+- `transform`
+  - resolved `conversation_rewrite` transform config for the current stage
 
 ## Available Lua Bindings
 
@@ -133,6 +153,12 @@ Current guaranteed bindings:
   - effect: emits a non-fatal stage warning into run report + warning console
     mode
   - return value: none
+- `Datagen.emitInfo(kind, message)`
+  - `kind`: non-empty string
+  - `message`: any value, converted to string
+  - effect: emits a non-warning informational event into the Lua stage
+    trace/report and summary-oriented console modes
+  - return value: none
 - `Datagen.emitMetric(name, value)`
   - records a numeric metric on the current Lua stage trace
   - `value` must be a finite number
@@ -144,7 +170,8 @@ Current guaranteed bindings:
   `Datagen.outputs()`, `Datagen.stageInfo()`
   - convenience accessors over the current runtime context
 - `Datagen.assert(condition, message)`, `Datagen.fail(message)`,
-  `Datagen.require(value, message?)`, `Datagen.requirePath(root, path, message?)`,
+  `Datagen.require(value, message?)`,
+  `Datagen.requirePath(root, path, message?)`,
   `Datagen.requireType(value, expectedType, message?)`
   - assertion helpers for failing fast with explicit Lua-stage errors
 - `Datagen.get(root, path, defaultValue?)`
@@ -161,7 +188,8 @@ Current guaranteed bindings:
   - immutable update that creates missing object-path segments
 - `Datagen.delete(root, path)`
   - immutable delete helper for object paths
-- `Datagen.merge(a, b)`, `Datagen.pick(root, paths)`, `Datagen.omit(root, paths)`
+- `Datagen.merge(a, b)`, `Datagen.pick(root, paths)`,
+  `Datagen.omit(root, paths)`
   - object shaping helpers
 - `Datagen.clone(value)`
   - deep clone utility
@@ -186,6 +214,19 @@ Current guaranteed bindings:
   `Datagen.endsWith(value, suffix)`, `Datagen.contains(value, needle)`,
   `Datagen.truncate(value, maxLen, suffix?)`
   - common string normalization helpers
+- `Datagen.regexTest(value, pattern, flags?)`
+  - returns true when JavaScript `RegExp(pattern, flags)` matches
+- `Datagen.regexMatch(value, pattern, flags?)`
+  - returns the first match or `nil`
+  - match shape: `{ value, index, captures, groups }`
+  - `index` is 1-based for Lua ergonomics
+- `Datagen.regexMatches(value, pattern, flags?)`
+  - returns all matches; the global flag is applied automatically
+- `Datagen.regexReplace(value, pattern, replacement, flags?)`
+  - replaces all matches; the global flag is applied automatically
+- `Datagen.regexSplit(value, pattern, flags?)`
+  - splits text using a JavaScript regex
+  - `flags` uses JavaScript regex flags such as `i`, `m`, `s`, and `u`
 - `Datagen.textTemplate(template, args?, ...positional)`
   - templating helper with placeholders:
     - named placeholders: `{name}`
@@ -197,11 +238,17 @@ Current guaranteed bindings:
   - prompt and formatting helpers
   - `Datagen.prompt(parts)` joins non-empty parts with blank lines
 - `LLM.generate(prompt, options?)`
-  - calls the current workflow stage model session and returns raw text
+  - calls the current workflow stage model settings and returns raw text
+  - each call is isolated from previous Lua `LLM.*` calls; include previous
+    outputs in prompt text explicitly when the model should see them
   - Lua receives the resolved string directly (no manual promise handling)
   - `options` supports:
     - `max_tokens` number
     - `temperature` number
+    - `num_ctx` integer
+    - `top_p` number
+    - `top_k` integer
+    - `min_p` number
     - `think` boolean
     - `reasoning_mode` one of `off | think | openai`
 - `LLM.generateObject(prompt, options?)`
@@ -217,8 +264,7 @@ Current guaranteed bindings:
   - sequentially executes an array of prompt strings and returns an array of
     text outputs in matching order
 - `LLM.withRetry(prompt, options?, retry?)`
-  - retries helper-local model call failures using
-    `{ maxAttempts, backoffMs }`
+  - retries helper-local model call failures using `{ maxAttempts, backoffMs }`
 - `LLM.generateObjectWithRetry(prompt, options?, retry?)`
   - retries `generateObject` failures while preserving the object-only JSON
     contract
@@ -231,6 +277,7 @@ Example:
 
 ```lua
 Datagen.emitWarning("lua.low_confidence", "Fallback branch used")
+Datagen.emitInfo("lua.fixed_inline_think", "Fixed inline think block")
 Datagen.emitMetric("selected_count", 3)
 local greeting = Datagen.textTemplate("Hello, {name}!", { name = "Ada" })
 local updated = Datagen.set({ item = { score = 1 } }, "item.score", 2)
@@ -296,6 +343,7 @@ Datagen stage traces can include:
 
 ```lua
 Datagen.emitWarning(kind, message)
+Datagen.emitInfo(kind, message)
 Datagen.emitMetric(name, value)
 Datagen.emitNote(kind, value)
 Datagen.emitDebug(label, value)

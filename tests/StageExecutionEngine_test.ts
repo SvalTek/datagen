@@ -1,8 +1,4 @@
-import {
-  assertEquals,
-  assertExists,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertExists, assertStringIncludes } from "@std/assert";
 import {
   ChatSession,
   type ChatTransport,
@@ -98,6 +94,40 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
   );
   assertStringIncludes(secondPrompt, '"stageIdentifier": "seed"');
   assertStringIncludes(secondPrompt, '"seed": [');
+});
+
+Deno.test("StageExecutionEngine sends stage system as a system message", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [JSON.stringify({ ok: true })],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages([{
+    name: "system-stage",
+    system: "You are a strict JSON reviewer.",
+    instructions: "Emit an object.",
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads[0].messages.map((message) => message.role), [
+    "system",
+    "user",
+  ]);
+  assertEquals(
+    seenPayloads[0].messages[0].content,
+    "You are a strict JSON reviewer.",
+  );
+  assertEquals(getUserPrompt(seenPayloads[0]).includes("System:\n"), false);
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[0]),
+    "Instructions:\nEmit an object.",
+  );
 });
 
 Deno.test("StageExecutionEngine returns structured invalid_json failure when model emits non-JSON", async () => {
@@ -1112,6 +1142,43 @@ Deno.test("StageExecutionEngine record_transform fails fast on authorization err
   assertEquals(result.traces[1].success, false);
 });
 
+Deno.test("StageExecutionEngine record_transform preserves non-auth model call warnings", async () => {
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: makeChatSessionFromResponses(
+      [new Error("HTTP 429: Too Many Requests")],
+      [],
+    ),
+  });
+
+  const result = await engine.executeStages(
+    [{
+      name: "rewrite",
+      mode: "record_transform",
+      instructions: "Rewrite assistant turns.",
+      transform: {
+        kind: "conversation_rewrite",
+        conversationsPath: "conversations",
+        roleField: "from",
+        contentField: "value",
+        targetRoles: ["gpt"],
+      },
+    }],
+    undefined,
+    [{
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Hello" },
+      ],
+    }],
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(result.warnings.length, 1);
+  assertEquals(result.warnings[0].kind, "model_call_failed");
+  assertStringIncludes(result.warnings[0].message, "429");
+});
+
 Deno.test("StageExecutionEngine iter retries after invalid json and succeeds", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
@@ -1184,7 +1251,7 @@ Deno.test("StageExecutionEngine iter retries after validator mismatch and succee
   assertEquals((result.outputsByStage.normalize as any[])[0].normalized, true);
   assertStringIncludes(
     getUserPrompt(seenPayloads[2]),
-    "Failure Kind: validator_mismatch",
+    "- Reason:",
   );
   assertStringIncludes(
     getUserPrompt(seenPayloads[2]),
@@ -1419,6 +1486,7 @@ Deno.test("StageExecutionEngine emits one iter progress event per item", async (
 
   assertEquals(result.ok, true);
   assertEquals(progressEvents, [
+    { stageIdentifier: "normalize", current: 0, total: 2, warningsSoFar: 0 },
     { stageIdentifier: "normalize", current: 1, total: 2, warningsSoFar: 0 },
     { stageIdentifier: "normalize", current: 2, total: 2, warningsSoFar: 0 },
   ]);
@@ -1481,8 +1549,107 @@ Deno.test("StageExecutionEngine emits record_transform progress events with warn
 
   assertEquals(result.ok, true);
   assertEquals(progressEvents, [
+    { current: 0, total: 2, warningsSoFar: 0 },
     { current: 1, total: 2, warningsSoFar: 0 },
     { current: 2, total: 2, warningsSoFar: 1 },
+  ]);
+});
+
+Deno.test("StageExecutionEngine emits record_transform progress before all parallel work finishes", async () => {
+  const progressEvents: Array<{
+    current: number;
+    total?: number;
+    warningsSoFar: number;
+  }> = [];
+  let resolveFirstProgress: (() => void) | undefined;
+  const firstProgressSeen = new Promise<void>((resolve) => {
+    resolveFirstProgress = resolve;
+  });
+  let finished = false;
+  let callIndex = 0;
+
+  const transport: ChatTransport = {
+    endpoint: "mock://stage-execution-delayed",
+    async request() {
+      const responseIndex = callIndex++;
+      if (responseIndex === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return {
+          choices: [{
+            message: { content: "<reasoning>Slow</reasoning>\nHello" },
+          }],
+        };
+      }
+
+      return {
+        choices: [{
+          message: { content: "<reasoning>Fast</reasoning>\nHello again" },
+        }],
+      };
+    },
+  };
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    globalParallelism: 2,
+    chatSession: new ChatSession("mock-model", {}, transport),
+    progress: {
+      onProgress: (event) => {
+        progressEvents.push({
+          current: event.current,
+          total: event.total,
+          warningsSoFar: event.warningsSoFar,
+        });
+        if (event.current === 1) {
+          resolveFirstProgress?.();
+          resolveFirstProgress = undefined;
+        }
+      },
+    },
+  });
+
+  const execution = engine.executeStages(
+    [{
+      name: "rewrite",
+      mode: "record_transform",
+      instructions: "Rewrite assistant turns",
+      transform: {
+        kind: "conversation_rewrite",
+        conversationsPath: "conversations",
+        roleField: "from",
+        contentField: "value",
+        targetRoles: ["gpt"],
+      },
+    }],
+    undefined,
+    [
+      {
+        conversations: [
+          { from: "human", value: "Hi" },
+          { from: "gpt", value: "Hello" },
+        ],
+      },
+      {
+        conversations: [
+          { from: "human", value: "Hi again" },
+          { from: "gpt", value: "Hello again" },
+        ],
+      },
+    ],
+  );
+  execution.then(() => {
+    finished = true;
+  });
+
+  await firstProgressSeen;
+  assertEquals(finished, false);
+
+  const result = await execution;
+  assertEquals(result.ok, true);
+  assertEquals(progressEvents, [
+    { current: 0, total: 2, warningsSoFar: 0 },
+    { current: 1, total: 2, warningsSoFar: 0 },
+    { current: 2, total: 2, warningsSoFar: 0 },
   ]);
 });
 
@@ -1546,6 +1713,98 @@ Deno.test("StageExecutionEngine emits warnings as they are generated", async () 
     { stageIdentifier: "rewrite", recordIndex: 1, kind: "empty_output" },
   ]);
   assertEquals(result.warnings.length, 1);
+});
+
+Deno.test("StageExecutionEngine emits record_transform warnings before all parallel work finishes", async () => {
+  const seenWarnings: Array<{
+    stageIdentifier: string;
+    recordIndex?: number;
+    kind: string;
+  }> = [];
+  let resolveFirstWarning: (() => void) | undefined;
+  const firstWarningSeen = new Promise<void>((resolve) => {
+    resolveFirstWarning = resolve;
+  });
+  let finished = false;
+  let callIndex = 0;
+
+  const transport: ChatTransport = {
+    endpoint: "mock://stage-execution-warning-delayed",
+    async request() {
+      const responseIndex = callIndex++;
+      if (responseIndex === 0) {
+        return {
+          choices: [{ message: { content: "   " } }],
+        };
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return {
+        choices: [{
+          message: { content: "<reasoning>Slow</reasoning>\nHello again" },
+        }],
+      };
+    },
+  };
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    globalParallelism: 2,
+    chatSession: new ChatSession("mock-model", {}, transport),
+    progress: {
+      onWarning: (warning) => {
+        seenWarnings.push({
+          stageIdentifier: warning.stageIdentifier,
+          recordIndex: warning.recordIndex,
+          kind: warning.kind,
+        });
+        resolveFirstWarning?.();
+        resolveFirstWarning = undefined;
+      },
+    },
+  });
+
+  const execution = engine.executeStages(
+    [{
+      name: "rewrite",
+      mode: "record_transform",
+      instructions: "Rewrite assistant turns",
+      transform: {
+        kind: "conversation_rewrite",
+        conversationsPath: "conversations",
+        roleField: "from",
+        contentField: "value",
+        targetRoles: ["gpt"],
+      },
+    }],
+    undefined,
+    [
+      {
+        conversations: [
+          { from: "human", value: "Hi" },
+          { from: "gpt", value: "Original" },
+        ],
+      },
+      {
+        conversations: [
+          { from: "human", value: "Hi again" },
+          { from: "gpt", value: "Hello again" },
+        ],
+      },
+    ],
+  );
+  execution.then(() => {
+    finished = true;
+  });
+
+  await firstWarningSeen;
+  assertEquals(finished, false);
+
+  const result = await execution;
+  assertEquals(result.ok, true);
+  assertEquals(seenWarnings, [
+    { stageIdentifier: "rewrite", recordIndex: 0, kind: "empty_output" },
+  ]);
 });
 
 Deno.test("StageExecutionEngine lua mode executes inline scripts and returns stage output", async () => {
@@ -1724,6 +1983,35 @@ Deno.test("StageExecutionEngine lua mode emits warnings via Datagen global bindi
   assertEquals(result.warnings.length, 1);
   assertEquals(result.warnings[0].kind, "lua.custom_warning");
   assertEquals(resultWarnings[0].message, "from lua");
+});
+
+Deno.test("StageExecutionEngine lua mode emits infos via Datagen global binding", async () => {
+  const resultInfos: Array<{ kind: string; message: string }> = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    progress: {
+      onInfo: (info) => {
+        resultInfos.push({ kind: info.kind, message: info.message });
+      },
+    },
+  });
+
+  const result = await engine.executeStages([{
+    id: "lua_info",
+    mode: "lua",
+    instructions: "Emit info",
+    lua: {
+      source: "inline",
+      code:
+        "Datagen.emitInfo('lua.fixed_inline_think', 'fixed inline think block'); return { done = true }",
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(result.infos?.length, 1);
+  assertEquals(result.infos?.[0].kind, "lua.fixed_inline_think");
+  assertEquals(resultInfos[0].message, "fixed inline think block");
+  assertEquals(result.traces[0].luaInfos?.[0].kind, "lua.fixed_inline_think");
 });
 
 Deno.test("StageExecutionEngine lua mode returns lua_execution_failed on script errors", async () => {
@@ -1946,6 +2234,54 @@ return {
   });
 });
 
+Deno.test("StageExecutionEngine lua mode exposes Datagen regex helpers", async () => {
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+  });
+
+  const result = await engine.executeStages([{
+    id: "lua_regex_helpers",
+    mode: "lua",
+    instructions: "Use regex helpers",
+    lua: {
+      source: "inline",
+      code: `
+local text = "User: Ada Lovelace <ada@example.com>\\nUser: Grace Hopper <grace@example.org>"
+local first = Datagen.regexMatch(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
+local all = Datagen.regexMatches(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
+local replaced = Datagen.regexReplace(text, "<[^>]+>", "<redacted>")
+local split = Datagen.regexSplit("alpha, beta;gamma", "\\\\s*[,;]\\\\s*")
+return {
+  hasEmail = Datagen.regexTest(text, "\\\\w+@example\\\\.(com|org)"),
+  firstValue = first.value,
+  firstIndex = first.index,
+  firstName = first.captures[1],
+  lastName = first.captures[2],
+  email = first.groups.email,
+  allCount = #all,
+  secondEmail = all[2].groups.email,
+  replaced = replaced,
+  split = split
+}
+`,
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(result.outputsByStage.lua_regex_helpers, {
+    hasEmail: true,
+    firstValue: "User: Ada Lovelace <ada@example.com>",
+    firstIndex: 1,
+    firstName: "Ada",
+    lastName: "Lovelace",
+    email: "ada@example.com",
+    allCount: 2,
+    secondEmail: "grace@example.org",
+    replaced: "User: Ada Lovelace <redacted>\nUser: Grace Hopper <redacted>",
+    split: ["alpha", "beta", "gamma"],
+  });
+});
+
 Deno.test("StageExecutionEngine lua mode exposes Datagen v2 context and path helpers", async () => {
   const session = makeChatSessionFromResponses(
     [JSON.stringify({ data: { answer: 42 } })],
@@ -1978,6 +2314,7 @@ local outputs = Datagen.outputs()
 local seedOut = Datagen.output("seed")
 local required = Datagen.requirePath(stageInput[1], "payload.value")
 local requiredType = Datagen.requireType(required, "number")
+local requiredArray = Datagen.requireType(Datagen.fromJson("[1,2,3]"), "array")
 local base = { nested = { value = 1 } }
 local created = Datagen.setOrCreate(base, "nested.extra.value", "ok")
 local removed = Datagen.delete({ keep = true, nested = { drop = true } }, "nested.drop")
@@ -1992,6 +2329,7 @@ return {
   outputAnswer = Datagen.get(seedOut, "data.answer"),
   outputsSeen = Datagen.get(outputs, "seed.data.answer"),
   requiredType = requiredType,
+  requiredArrayCount = #requiredArray,
   created = created,
   removed = removed,
   merged = merged,
@@ -2026,6 +2364,7 @@ return {
     outputAnswer: 42,
     outputsSeen: 42,
     requiredType: 7,
+    requiredArrayCount: 3,
     created: { nested: { value: 1, extra: { value: "ok" } } },
     removed: { keep: true, nested: {} },
     merged: { a: 1, b: 2, nested: { left: true, right: true } },
@@ -2209,6 +2548,8 @@ return {
   assertEquals(seenPayloads.length, 2);
   assertStringIncludes(getUserPrompt(seenPayloads[0]), "summarize");
   assertStringIncludes(getUserPrompt(seenPayloads[1]), "return object");
+  assertEquals(seenPayloads[0].messages.length, 1);
+  assertEquals(seenPayloads[1].messages.length, 1);
   assertEquals(seenPayloads[0].max_tokens, 33);
   assertEquals(seenPayloads[0].temperature, 0.15);
   assertEquals(seenPayloads[0].think, true);
@@ -2272,6 +2613,9 @@ return {
   assertStringIncludes(getUserPrompt(seenPayloads[4]), "retry prompt");
   assertStringIncludes(getUserPrompt(seenPayloads[5]), "retry object");
   assertStringIncludes(getUserPrompt(seenPayloads[6]), "retry object");
+  for (const payload of seenPayloads) {
+    assertEquals(payload.messages.length, 1);
+  }
 });
 
 Deno.test("StageExecutionEngine lua mode fails when Datagen.emitMetric receives a non-finite number", async () => {
@@ -2295,7 +2639,10 @@ return { ok = true }
   assertEquals(result.ok, false);
   assertExists(result.failedStage);
   assertEquals(result.failedStage!.error.kind, "lua_execution_failed");
-  assertStringIncludes(result.failedStage!.error.message, "finite numeric value");
+  assertStringIncludes(
+    result.failedStage!.error.message,
+    "finite numeric value",
+  );
 });
 
 Deno.test("StageExecutionEngine lua mode reports lua_execution_failed when LLM.generateObject gets non-JSON", async () => {

@@ -275,6 +275,10 @@ function invalidComparisonType(
   );
 }
 
+function normalizeRegexTarget(value: string): string {
+  return value.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+}
+
 function issueFromSimilarityRule(
   rule: ValidationRuleInput,
   kind:
@@ -363,6 +367,7 @@ function evaluateRule(
 
     case "regex": {
       if (typeof target !== "string") return [invalidType(rule, "a string target")];
+      const regexTarget = normalizeRegexTarget(target);
       let pattern: RegExp;
       try {
         pattern = new RegExp(rule.pattern, rule.flags);
@@ -373,7 +378,7 @@ function evaluateRule(
           error instanceof Error ? error.message : String(error),
         )];
       }
-      return pattern.test(target)
+      return pattern.test(regexTarget)
         ? []
         : [issueFromRule(
           rule,
@@ -384,6 +389,7 @@ function evaluateRule(
 
     case "not_regex": {
       if (typeof target !== "string") return [invalidType(rule, "a string target")];
+      const regexTarget = normalizeRegexTarget(target);
       let pattern: RegExp;
       try {
         pattern = new RegExp(rule.pattern, rule.flags);
@@ -394,7 +400,7 @@ function evaluateRule(
           error instanceof Error ? error.message : String(error),
         )];
       }
-      return pattern.test(target)
+      return pattern.test(regexTarget)
         ? [issueFromRule(
           rule,
           "not_regex",

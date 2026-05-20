@@ -1,8 +1,6 @@
+import { assertEquals, assertRejects } from "@std/assert";
 import {
-  assertEquals,
-  assertRejects,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
-import {
+  countInputDatasetRecords,
   inferInputFormat,
   InputDatasetParseError,
   InputDatasetRemapError,
@@ -22,7 +20,10 @@ Deno.test({
     const filePath = await Deno.makeTempFile({ suffix: ".json" });
 
     try {
-      await Deno.writeTextFile(filePath, JSON.stringify([{ id: 1 }, { id: 2 }]));
+      await Deno.writeTextFile(
+        filePath,
+        JSON.stringify([{ id: 1 }, { id: 2 }]),
+      );
       const result = await loadInputDataset({ path: filePath });
       assertEquals(result.format, "json");
       assertEquals(result.records, [{ id: 1 }, { id: 2 }]);
@@ -91,6 +92,30 @@ Deno.test({
       });
       assertEquals(result.format, "jsonl");
       assertEquals(result.records, [{ id: 3 }]);
+    } finally {
+      await Deno.remove(filePath).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "countInputDatasetRecords counts sliced JSONL records for streaming totals",
+  permissions: { read: true, write: true },
+  async fn() {
+    const filePath = await Deno.makeTempFile({ suffix: ".jsonl" });
+
+    try {
+      await Deno.writeTextFile(
+        filePath,
+        '{"id":1}\n\n{"id":2}\n{"id":3}\n{"id":4}\n',
+      );
+      const count = await countInputDatasetRecords({
+        path: filePath,
+        offset: 1,
+        limit: 2,
+      });
+      assertEquals(count, 2);
     } finally {
       await Deno.remove(filePath).catch(() => {});
     }

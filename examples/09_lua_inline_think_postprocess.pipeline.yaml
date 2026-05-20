@@ -1,0 +1,33 @@
+version: 1
+name: 09-lua-inline-think-postprocess
+description: Real-world conversation_rewrite pipeline using a file-backed turnPostprocess hook to normalize inline <think> blocks.
+
+input:
+  path: ./examples/data/09_inline_think_postprocess_fixture.jsonl
+  format: jsonl
+
+model: llama3.2:latest
+provider: ollama
+endpoint: http://localhost:11434/
+outputDir: ./examples/outputs
+
+stages:
+  - id: rewrite_with_think_postprocess
+    mode: record_transform
+    input:
+      source: pipeline_input
+    instructions: Rewrite assistant turns and ensure think blocks are placed on their own lines.
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles:
+        - assistant
+        - gpt
+      turnPostprocess:
+        source: file
+        filePath: ./lua/09_fix_inline_think.lua
+        runtime:
+          functionTimeoutMs: 1000
+          openStandardLibs: true

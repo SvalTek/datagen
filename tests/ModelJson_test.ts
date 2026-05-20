@@ -1,7 +1,4 @@
-import {
-  assertEquals,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertThrows } from "@std/assert";
 import { extractJsonCandidate, parseModelJson } from "../lib/ModelJson.ts";
 
 Deno.test("extractJsonCandidate unwraps embedded fenced json", () => {
@@ -54,7 +51,7 @@ function greet(name) {
 
   assertEquals(parseModelJson(raw), {
     content:
-      "<think>Plan the explanation.</think>\nSure, here's an example:\n\n```\nfunction greet(name) {\n  console.log(\"Hello, \" + name);\n}\n```",
+      '<think>Plan the explanation.</think>\nSure, here\'s an example:\n\n```\nfunction greet(name) {\n  console.log("Hello, " + name);\n}\n```',
   });
 });
 

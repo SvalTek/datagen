@@ -1,5 +1,8 @@
-import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.203.0/assert/mod.ts";
-import { RequestChatCompletion, RequestChatStream } from "../lib/ChatSession.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  RequestChatCompletion,
+  RequestChatStream,
+} from "../lib/ChatSession.ts";
 
 const LIVE_MODEL = "llama3.2:latest";
 

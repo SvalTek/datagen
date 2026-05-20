@@ -43,7 +43,7 @@ export interface Stage {
 
   // ─── Optional Fields ─────────────────────────────────────────────────
 
-  /** OPTIONAL: system prompt to guide the model's behavior during this stage. */
+  /** OPTIONAL: system prompt sent as a provider system message during this stage. */
   system?: string;
 
   /** OPTIONAL: A set of rules that can be used to validate the model's output during this stage.
@@ -59,7 +59,7 @@ export interface Stage {
     exclude?: string[];
   };
 
-  /** OPTIONAL: A string representing the history of interactions or context for this stage.
+  /** OPTIONAL: A prompt-text string representing interactions or context for this stage.
    * Can be used to provide additional information or context to the model which may be relevant for generating responses.
    * (e.g., previous conversations, user preferences, or any relevant background information).
    */
@@ -101,6 +101,18 @@ export interface Stage {
     targetRoles: string[];
     includeOriginalTargetTurn?: boolean;
     turnPreprocess?: {
+      source: "inline" | "file";
+      code?: string;
+      filePath?: string;
+      runtime?: {
+        functionTimeoutMs?: number;
+        openStandardLibs?: boolean;
+        injectObjects?: boolean;
+        enableProxy?: boolean;
+        traceAllocations?: boolean;
+      };
+    };
+    turnPostprocess?: {
       source: "inline" | "file";
       code?: string;
       filePath?: string;
@@ -340,6 +352,14 @@ export interface PipelineDocument {
   maxTokens?: number;
   /** OPTIONAL: Default completion temperature for this pipeline run. */
   temperature?: number;
+  /** OPTIONAL: Default context window for provider backends that support it. */
+  numCtx?: number;
+  /** OPTIONAL: Default nucleus sampling probability for completions. */
+  topP?: number;
+  /** OPTIONAL: Default top-k sampling limit for completions. */
+  topK?: number;
+  /** OPTIONAL: Default minimum probability threshold for completions. */
+  minP?: number;
   /** OPTIONAL: Source dataset input definition for transform pipelines. */
   input?: PipelineInput;
   /** OPTIONAL: Output directory where final JSONL is written. Defaults to ./output. */
@@ -392,52 +412,63 @@ const StageWhenSchema = z.object({
   }
 });
 
-const EmbeddedLuaSchema = z.object({
-  source: z.enum(["inline", "file"]),
-  code: z.string().min(1).optional(),
-  filePath: z.string().min(1).optional(),
-  runtime: z.object({
-    functionTimeoutMs: z.number().int().nonnegative().optional(),
-    openStandardLibs: z.boolean().optional(),
-    injectObjects: z.boolean().optional(),
-    enableProxy: z.boolean().optional(),
-    traceAllocations: z.boolean().optional(),
-  }).strict().optional(),
-}).strict().superRefine((value, ctx) => {
-  if (value.source === "inline") {
-    if (!value.code?.trim()) {
-      ctx.addIssue({
-        code: "custom",
-        message: "turnPreprocess.code is required when turnPreprocess.source is inline",
-        path: ["code"],
-      });
+function createEmbeddedLuaSchema(hookName: string) {
+  return z.object({
+    source: z.enum(["inline", "file"]),
+    code: z.string().min(1).optional(),
+    filePath: z.string().min(1).optional(),
+    runtime: z.object({
+      functionTimeoutMs: z.number().int().nonnegative().optional(),
+      openStandardLibs: z.boolean().optional(),
+      injectObjects: z.boolean().optional(),
+      enableProxy: z.boolean().optional(),
+      traceAllocations: z.boolean().optional(),
+    }).strict().optional(),
+  }).strict().superRefine((value, ctx) => {
+    if (value.source === "inline") {
+      if (!value.code?.trim()) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            `${hookName}.code is required when ${hookName}.source is inline`,
+          path: ["code"],
+        });
+      }
+      if (value.filePath !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            `${hookName}.filePath is not allowed when ${hookName}.source is inline`,
+          path: ["filePath"],
+        });
+      }
     }
-    if (value.filePath !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "turnPreprocess.filePath is not allowed when turnPreprocess.source is inline",
-        path: ["filePath"],
-      });
-    }
-  }
 
-  if (value.source === "file") {
-    if (!value.filePath?.trim()) {
-      ctx.addIssue({
-        code: "custom",
-        message: "turnPreprocess.filePath is required when turnPreprocess.source is file",
-        path: ["filePath"],
-      });
+    if (value.source === "file") {
+      if (!value.filePath?.trim()) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            `${hookName}.filePath is required when ${hookName}.source is file`,
+          path: ["filePath"],
+        });
+      }
+      if (value.code !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            `${hookName}.code is not allowed when ${hookName}.source is file`,
+          path: ["code"],
+        });
+      }
     }
-    if (value.code !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "turnPreprocess.code is not allowed when turnPreprocess.source is file",
-        path: ["code"],
-      });
-    }
-  }
-});
+  });
+}
+
+const EmbeddedLuaSchema = createEmbeddedLuaSchema("turnPreprocess");
+const TurnPostprocessEmbeddedLuaSchema = createEmbeddedLuaSchema(
+  "turnPostprocess",
+);
 
 export const ConversationRewriteTransformSchema = z.object({
   kind: z.literal("conversation_rewrite"),
@@ -447,6 +478,7 @@ export const ConversationRewriteTransformSchema = z.object({
   targetRoles: z.array(z.string().min(1)).min(1),
   includeOriginalTargetTurn: z.boolean().optional(),
   turnPreprocess: EmbeddedLuaSchema.optional(),
+  turnPostprocess: TurnPostprocessEmbeddedLuaSchema.optional(),
   turnWhen: StageWhenSchema.optional(),
 }).strict();
 
@@ -886,13 +918,18 @@ export const PipelineDocumentSchema = z.object({
   model: z.string().min(1).optional(),
   endpoint: z.string().min(1).optional(),
   provider: z.enum(["openai", "ollama"]).optional(),
-  structuredOutputMode: z.enum(["object", "json", "json-array", "off"]).optional(),
+  structuredOutputMode: z.enum(["object", "json", "json-array", "off"])
+    .optional(),
   reasoningMode: z.enum(["off", "think", "openai"]).optional(),
   apiKeyEnv: z.string().min(1).optional(),
   httpReferer: z.string().min(1).optional(),
   xTitle: z.string().min(1).optional(),
   maxTokens: z.number().int().nonnegative().optional(),
   temperature: z.number().optional(),
+  numCtx: z.number().int().nonnegative().optional(),
+  topP: z.number().optional(),
+  topK: z.number().int().nonnegative().optional(),
+  minP: z.number().optional(),
   input: PipelineInputSchema.optional(),
   outputDir: z.string().min(1).optional(),
   repeat: z.number().int().min(1).optional(),

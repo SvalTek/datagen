@@ -1,11 +1,5 @@
-import {
-  assertEquals,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
-import {
-  getValueAtPath,
-  setValueAtPathClone,
-} from "../lib/ObjectPath.ts";
+import { assertEquals, assertThrows } from "@std/assert";
+import { getValueAtPath, setValueAtPathClone } from "../lib/ObjectPath.ts";
 
 Deno.test("getValueAtPath resolves top-level and nested paths", () => {
   const record = {

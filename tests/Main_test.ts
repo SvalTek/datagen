@@ -1,8 +1,5 @@
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
-import { relative } from "https://deno.land/std@0.203.0/path/mod.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { relative } from "@std/path";
 
 function startLocalServer(
   handler: (req: Request) => Response | Promise<Response>,
@@ -10,7 +7,11 @@ function startLocalServer(
   const controller = new AbortController();
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, signal: controller.signal },
-    handler,
+    async (req) => {
+      const requestClone = req.clone();
+      const response = await handler(req);
+      return await maybeConvertJsonChatCompletionToSse(requestClone, response);
+    },
   );
   const addr = server.addr as Deno.NetAddr;
 
@@ -21,6 +22,64 @@ function startLocalServer(
       await server.finished.catch(() => {});
     },
   };
+}
+
+async function maybeConvertJsonChatCompletionToSse(
+  req: Request,
+  response: Response,
+): Promise<Response> {
+  if (!response.ok) return response;
+
+  let payload: unknown;
+  try {
+    payload = await req.json();
+  } catch {
+    return response;
+  }
+
+  if (
+    !payload || typeof payload !== "object" ||
+    (payload as { stream?: unknown }).stream !== true
+  ) {
+    return response;
+  }
+
+  let body: unknown;
+  try {
+    body = await response.clone().json();
+  } catch {
+    return response;
+  }
+
+  const message = (body as {
+    choices?: Array<{ message?: Record<string, unknown> }>;
+  })?.choices?.[0]?.message;
+  const content = typeof message?.content === "string" ? message.content : "";
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (content.length > 0) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${
+              JSON.stringify({
+                choices: [{ delta: { content } }],
+              })
+            }\n\n`,
+          ),
+        );
+      }
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+    },
+  });
 }
 
 Deno.test({
@@ -159,6 +218,10 @@ model: yaml-model
 endpoint: ${server.baseUrl}
 maxTokens: 2048
 temperature: 1.5
+numCtx: 12288
+topP: 0.91
+topK: 42
+minP: 0.07
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
@@ -190,6 +253,10 @@ stages:
       assertEquals(report.ok, true);
       assertEquals(lastPayload?.max_tokens, 2048);
       assertEquals(lastPayload?.temperature, 1.5);
+      assertEquals(lastPayload?.num_ctx, 12288);
+      assertEquals(lastPayload?.top_p, 0.91);
+      assertEquals(lastPayload?.top_k, 42);
+      assertEquals(lastPayload?.min_p, 0.07);
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -199,7 +266,34 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts repeats non-streaming workflows and appends each final output to JSONL",
+  name: "main.ts rejects negative --top-k values",
+  permissions: { read: true, run: true, env: true },
+  async fn() {
+    const output = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-read",
+        "--allow-env",
+        "main.ts",
+        "--top-k",
+        "-1",
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+
+    const stderr = new TextDecoder().decode(output.stderr);
+    assertEquals(output.code, 2);
+    assertStringIncludes(
+      stderr,
+      "Invalid value for --top-k. Expected integer >= 0",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "main.ts repeats non-streaming workflows and appends each final output to JSONL",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     let callCount = 0;
@@ -255,7 +349,9 @@ stages:
       const output = await command.output();
       const stdout = new TextDecoder().decode(output.stdout).trim();
       const report = JSON.parse(stdout);
-      const jsonlText = await Deno.readTextFile(`${outputDir}/repeat-run.jsonl`);
+      const jsonlText = await Deno.readTextFile(
+        `${outputDir}/repeat-run.jsonl`,
+      );
 
       assertEquals(output.code, 0);
       assertEquals(report.ok, true);
@@ -287,7 +383,8 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts repeats lua workflows with fresh LLM chat history each iteration",
+  name:
+    "main.ts repeats lua workflows with fresh LLM chat history each iteration",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const seenMessageCounts: number[] = [];
@@ -369,7 +466,8 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts repeats workflows with array final outputs and preserves flat JSONL shape",
+  name:
+    "main.ts repeats workflows with array final outputs and preserves flat JSONL shape",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     let seedCallCount = 0;
@@ -446,7 +544,9 @@ stages:
 
       const output = await command.output();
       const report = JSON.parse(new TextDecoder().decode(output.stdout).trim());
-      const jsonlText = await Deno.readTextFile(`${outputDir}/repeat-array-run.jsonl`);
+      const jsonlText = await Deno.readTextFile(
+        `${outputDir}/repeat-array-run.jsonl`,
+      );
 
       assertEquals(output.code, 0);
       assertEquals(report.ok, true);
@@ -467,7 +567,8 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts includes per-stage warning and success percentages in stageMeta",
+  name:
+    "main.ts includes per-stage warning and success percentages in stageMeta",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const server = startLocalServer(async (_req) =>
@@ -650,13 +751,21 @@ stages:
         assertEquals(output.code, 0);
       }
 
-      assertEquals(seenPayloads[0].think, undefined);
+      assertEquals(seenPayloads[0].think, true);
       assertEquals(seenPayloads[0].extra_body, undefined);
       assertEquals(seenPayloads[1].think, undefined);
-      assertEquals(seenPayloads[1].extra_body, undefined);
-      assertEquals(seenPayloads[2].think, undefined);
+      assertEquals(seenPayloads[1].extra_body, {
+        reasoning: { enabled: true },
+      });
+      assertEquals(seenPayloads[2].think, false);
+      assertEquals(seenPayloads[2].encapsulate_thinking, false);
+      assertEquals(seenPayloads[2].reasoning_format, "none");
+      assertEquals(seenPayloads[2].reasoning_effort, "none");
       assertEquals(seenPayloads[2].extra_body, undefined);
-      assertEquals(seenPayloads[3].think, undefined);
+      assertEquals(seenPayloads[3].think, false);
+      assertEquals(seenPayloads[3].encapsulate_thinking, false);
+      assertEquals(seenPayloads[3].reasoning_format, "none");
+      assertEquals(seenPayloads[3].reasoning_effort, "none");
       assertEquals(seenPayloads[3].extra_body, undefined);
     } finally {
       await server.close();
@@ -2418,10 +2527,12 @@ Deno.test({
 name: thoughts-run
 model: yaml-model
 endpoint: ${server.baseUrl}
+reasoningMode: think
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
     instructions: Generate one object
+    reasoning: true
 `,
       );
 
@@ -2703,6 +2814,7 @@ stages:
 
       assertEquals(firstRun.code, 0);
       assertEquals(firstReport.ok, true);
+      assertEquals(firstReport.inputRecordCount, 2);
       assertEquals(firstReport.processedCount, 2);
       assertEquals(checkpoint.nextRecordOffset, 2);
       assertEquals(checkpoint.pipelinePath, canonicalPipelinePath);
@@ -2746,7 +2858,8 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts fails clearly when resume checkpoint references a missing workflow file",
+  name:
+    "main.ts fails clearly when resume checkpoint references a missing workflow file",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const server = startLocalServer(async () =>
@@ -2801,11 +2914,14 @@ stages:
 `,
       );
 
-      const checkpointPath = `${outputDir}/missing-checkpoint-workflow.checkpoint.json`;
+      const checkpointPath =
+        `${outputDir}/missing-checkpoint-workflow.checkpoint.json`;
       await Deno.writeTextFile(
         checkpointPath,
         JSON.stringify({
-          pipelinePath: `${outputDir.replace(/\\/g, "/")}/deleted.pipeline.yaml`,
+          pipelinePath: `${
+            outputDir.replace(/\\/g, "/")
+          }/deleted.pipeline.yaml`,
           stageIdentifier: "rewrite",
           nextRecordOffset: 0,
           updatedAt: new Date().toISOString(),
@@ -2835,7 +2951,10 @@ stages:
       assertEquals(output.code, 2);
       assertEquals(report.ok, false);
       assertEquals(report.errorType, "RuntimeError");
-      assertStringIncludes(report.error.message, "Checkpoint references a missing workflow file");
+      assertStringIncludes(
+        report.error.message,
+        "Checkpoint references a missing workflow file",
+      );
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -2908,6 +3027,86 @@ stages:
       });
     } finally {
       await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts runs example 09 turnPostprocess inline think normalization",
+  permissions: { read: true, write: true, run: true, env: true, net: true },
+  async fn() {
+    let callCount = 0;
+    const server = startLocalServer(async (_req) => {
+      callCount++;
+      if (callCount === 1) {
+        return Response.json({
+          choices: [{
+            message: { content: "*text <think>monolog</think>* text" },
+          }],
+        });
+      }
+      return Response.json({
+        choices: [{
+          message: {
+            content:
+              '*He sighed loudly* "Yes i know"\n*<think>monolog</think>*\nAs he exited the room',
+          },
+        }],
+      });
+    });
+
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-lua-inline-think-",
+    });
+
+    try {
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-env",
+          "--allow-net",
+          "main.ts",
+          "--console",
+          "full",
+          "--provider",
+          "openai",
+          "--endpoint",
+          server.baseUrl,
+          "--output-dir",
+          outputDir,
+          "./examples/09_lua_inline_think_postprocess.pipeline.yaml",
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      const report = JSON.parse(new TextDecoder().decode(output.stdout).trim());
+      const outputJsonl = await Deno.readTextFile(report.outputJsonlPath);
+      const lines = outputJsonl.trim().split("\n");
+      const first = JSON.parse(lines[0]);
+      const second = JSON.parse(lines[1]);
+
+      assertEquals(output.code, 0);
+      assertEquals(report.ok, true);
+      assertEquals(report.result.ok, true);
+      assertEquals(callCount, 2);
+      assertEquals(
+        first.conversations[1].value,
+        "*text*\n<think>monolog</think>\ntext",
+      );
+      assertEquals(
+        second.conversations[1].value,
+        '*He sighed loudly* "Yes i know"\n<think>monolog</think>\nAs he exited the room',
+      );
+      assertStringIncludes(
+        JSON.stringify(report.result.infos ?? []),
+        "lua.fixed_inline_think",
+      );
+    } finally {
+      await server.close();
       await Deno.remove(outputDir, { recursive: true }).catch(() => {});
     }
   },

@@ -1,8 +1,4 @@
-import {
-  assertEquals,
-  assertRejects,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { TextTemplate } from "../lib/TextTemplate.ts";
 
 Deno.test("TextTemplate renders basic named placeholders", async () => {

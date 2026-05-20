@@ -1,7 +1,4 @@
-import {
-  assertEquals,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertThrows } from "@std/assert";
 import {
   InputDatasetRemapError,
   remapInputDataset,
@@ -194,7 +191,11 @@ Deno.test("remapInputDataset fails fast on invalid Alpaca records", () => {
   assertThrows(
     () =>
       remapInputDataset(
-        [{ instruction: "Explain recursion.", input: ["bad"], output: "Recursion is..." }],
+        [{
+          instruction: "Explain recursion.",
+          input: ["bad"],
+          output: "Recursion is...",
+        }],
         { kind: "alpaca" },
       ),
     InputDatasetRemapError,

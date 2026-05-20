@@ -1,23 +1,49 @@
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { CliReporter } from "../lib/CliReporter.ts";
 
 function makeReporter(
   options: ConstructorParameters<typeof CliReporter>[0],
-): { reporter: CliReporter; stdout: string[]; stderr: string[]; rawStdout: string[]; rawStderr: string[] } {
+): {
+  reporter: CliReporter;
+  stdout: string[];
+  stderr: string[];
+  rawStdout: string[];
+  rawStderr: string[];
+  tickStartupPulse: () => void;
+} {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const rawStdout: string[] = [];
   const rawStderr: string[] = [];
+  let nextTimerId = 1;
+  const intervals = new Map<number, () => void>();
   const reporter = new CliReporter(options, {
     writeStdoutLine: (line) => stdout.push(line),
     writeStderrLine: (line) => stderr.push(line),
     writeStdoutRaw: (text) => rawStdout.push(text),
     writeStderrRaw: (text) => rawStderr.push(text),
+    now: () => 0,
+    setInterval: (callback) => {
+      const id = nextTimerId++;
+      intervals.set(id, callback);
+      return id;
+    },
+    clearInterval: (id) => {
+      intervals.delete(id);
+    },
   });
-  return { reporter, stdout, stderr, rawStdout, rawStderr };
+  return {
+    reporter,
+    stdout,
+    stderr,
+    rawStdout,
+    rawStderr,
+    tickStartupPulse: () => {
+      for (const callback of intervals.values()) {
+        callback();
+      }
+    },
+  };
 }
 
 Deno.test("CliReporter summary mode prints start and finish summaries", () => {
@@ -118,6 +144,51 @@ Deno.test("CliReporter warnings mode prints compact warning lines", () => {
   assertEquals(stdout[1], "  Value must contain <think>");
 });
 
+Deno.test("CliReporter summary mode prints compact info lines", () => {
+  const { reporter, stdout } = makeReporter({
+    consoleMode: "summary",
+    progressEnabled: false,
+    showThoughts: false,
+  });
+
+  reporter.onInfo({
+    stageIdentifier: "rewrite",
+    stageIndex: 0,
+    recordIndex: 4,
+    turnIndex: 1,
+    kind: "lua.fixed_inline_think",
+    message: "Fixed inline think block in postprocess.",
+  });
+
+  assertEquals(
+    stdout[0],
+    "INFO stage=rewrite record=4 turn=1 kind=lua.fixed_inline_think",
+  );
+  assertEquals(stdout[1], "  Fixed inline think block in postprocess.");
+});
+
+Deno.test("CliReporter normalizes carriage returns in line-based console output", () => {
+  const { reporter, stdout } = makeReporter({
+    consoleMode: "warnings",
+    progressEnabled: false,
+    showThoughts: false,
+  });
+
+  reporter.onWarning({
+    stageIdentifier: "rewrite",
+    stageIndex: 0,
+    recordIndex: 2,
+    kind: "lua.custom_warning",
+    message: "first line\rsecond line\r\nthird line",
+  });
+
+  assertEquals(
+    stdout[0],
+    "WARN stage=rewrite record=2 kind=lua.custom_warning",
+  );
+  assertEquals(stdout[1], "  first line\nsecond line\nthird line");
+});
+
 Deno.test("CliReporter warning output clears an active progress line first", () => {
   const { reporter, stdout, rawStdout } = makeReporter({
     consoleMode: "warnings",
@@ -205,4 +276,80 @@ Deno.test("CliReporter progress rendering updates a single line", () => {
   assertStringIncludes(rawStdout[1], "\r[rewrite] 3/3");
   assertStringIncludes(rawStdout[2], "\r[rewrite] 3/3");
   assertStringIncludes(rawStdout[2], "complete");
+});
+
+Deno.test("CliReporter unknown-total progress does not render as complete", () => {
+  const { reporter, rawStdout } = makeReporter({
+    consoleMode: "summary",
+    progressEnabled: true,
+    showThoughts: false,
+  });
+
+  reporter.onProgress({
+    stageIdentifier: "stream-rewrite",
+    stageIndex: 0,
+    mode: "record_transform",
+    current: 1,
+    warningsSoFar: 6,
+  });
+
+  assertEquals(rawStdout.length, 1);
+  assertStringIncludes(rawStdout[0], "\r[stream-rewrite] 1");
+  assertStringIncludes(rawStdout[0], "warnings=6");
+  const markerIndex = rawStdout[0].indexOf("⟾➤");
+  assertEquals(markerIndex >= 0, true);
+  assertEquals(markerIndex < rawStdout[0].length - 12, true);
+});
+
+Deno.test("CliReporter renders a startup heartbeat before first progress", () => {
+  const { reporter, rawStdout, tickStartupPulse } = makeReporter({
+    consoleMode: "warnings",
+    progressEnabled: true,
+    showThoughts: false,
+  });
+
+  reporter.startRun({
+    pipelineName: "demo",
+    pipelinePath: "demo.pipeline.yaml",
+    model: "mock-model",
+    outputJsonlPath: "./tests/outputs/demo.jsonl",
+    stageCount: 1,
+    firstStageMode: "record_transform",
+  });
+  tickStartupPulse();
+  tickStartupPulse();
+
+  assertEquals(rawStdout.length, 3);
+  assertStringIncludes(rawStdout[0], "\rstarting.");
+  assertStringIncludes(rawStdout[1], "\rstarting..");
+  assertStringIncludes(rawStdout[2], "\rstarting...");
+});
+
+Deno.test("CliReporter clears startup heartbeat when real progress arrives", () => {
+  const { reporter, rawStdout } = makeReporter({
+    consoleMode: "warnings",
+    progressEnabled: true,
+    showThoughts: false,
+  });
+
+  reporter.startRun({
+    pipelineName: "demo",
+    pipelinePath: "demo.pipeline.yaml",
+    model: "mock-model",
+    outputJsonlPath: "./tests/outputs/demo.jsonl",
+    stageCount: 1,
+    firstStageMode: "record_transform",
+  });
+  reporter.onProgress({
+    stageIdentifier: "rewrite",
+    stageIndex: 0,
+    mode: "record_transform",
+    current: 1,
+    total: 3,
+    warningsSoFar: 0,
+  });
+
+  assertEquals(rawStdout.length, 2);
+  assertStringIncludes(rawStdout[0], "\rstarting.");
+  assertStringIncludes(rawStdout[1], "\r[rewrite] 1/3");
 });

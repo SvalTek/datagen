@@ -1,7 +1,7 @@
-import { parse } from "jsr:@std/yaml";
+import { parse } from "@std/yaml";
 import {
-  PipelineDocumentSchema,
   type PipelineDocumentInput,
+  PipelineDocumentSchema,
 } from "../structures/TaskSchema.ts";
 
 export class PipelineParseError extends Error {
@@ -24,14 +24,19 @@ export function parsePipelineYaml(yamlText: string): PipelineDocumentInput {
   try {
     parsed = parse(yamlText);
   } catch (error) {
-    throw new PipelineParseError("Failed to parse pipeline YAML", { cause: error });
+    throw new PipelineParseError("Failed to parse pipeline YAML", {
+      cause: error,
+    });
   }
 
   const validated = PipelineDocumentSchema.safeParse(parsed);
   if (!validated.success) {
-    throw new PipelineValidationError("Pipeline YAML failed schema validation", {
-      cause: validated.error,
-    });
+    throw new PipelineValidationError(
+      "Pipeline YAML failed schema validation",
+      {
+        cause: validated.error,
+      },
+    );
   }
 
   return validated.data;
@@ -43,4 +48,3 @@ export async function loadPipelineFromFile(
   const yamlText = await Deno.readTextFile(filePath);
   return parsePipelineYaml(yamlText);
 }
-
