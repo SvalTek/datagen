@@ -77,6 +77,10 @@ Behavior:
 - if `--resume` is provided, that path is loaded as checkpoint input
 - `--resume` also reuses the same path for checkpoint writes when checkpoint
   writing is enabled
+- resume validates the checkpoint's recorded output JSONL path against the
+  current resolved output path before appending, so changing `--output-dir` or
+  workflow output settings between runs fails instead of writing a partial tail
+  to a different file
 
 Streaming note:
 
@@ -159,6 +163,57 @@ Progress behavior:
 - `record_transform` shows per-record progress
 - `batch` does not show bar-style iterative progress
 
+### Completion Mode
+
+- `--completion-mode <mode>`
+
+Selects how the prompt is sent to the model.
+
+Supported values:
+- `chat` (default): sends messages as a structured message array
+- `text`: renders messages through the chat template and sends as a single prompt
+  string via `/v1/completions`
+
+Use `text` mode when:
+- working with completion-only models that don't support chat format
+- the model expects a raw text prompt with structured delimiters via a chat
+  template
+
+Note:
+- Text-completion mode requires an OpenAI-compatible provider (`--provider openai`).
+- The Ollama provider does not support text-completion mode; use chat mode or
+  an OpenAI-compatible backend instead.
+
+Can be overridden by workflow `completionMode`.
+
+### Chat Template
+
+- `--chat-template <value>
+
+Controls how messages are rendered into the prompt format.
+
+Accepts:
+- A built-in template name: `chatml`, `llama3`, `mistral`, `default`
+- Inline Nunjucks/Jinja2 template code (treated as raw template)
+- `file:<path>` — load template from a file
+- `named:<name>` — same as passing the built-in name directly
+
+The template receives:
+- `messages` array: `{ role, content }` objects
+- `add_generation_prompt`: boolean (true by default)
+- `bos_token`: boolean (false by default)
+
+Built-in templates:
+- `chatml` — `<|im_start|>role\ncontent<|im_end|>` (Qwen, Phi-3)
+- `llama3` — `<|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` (Llama 3/3.1/3.2)
+- `mistral` — `[INST] instruction [/INST]` (Mistral, Mixtral)
+- `default` — `Role: content` simple format (fallback)
+
+Example:
+```bash
+deno run -A main.ts workflow.yaml --chat-template chatml --completion-mode text
+```
+
 ### Thoughts / Reasoning Output
 
 - `--show-thoughts`
@@ -182,6 +237,14 @@ Datagen requires a model from one of:
 
 If none are set, the run fails with a usage/config error and writes a failure
 report.
+
+## Completion Mode Requirement
+
+When using `--completion-mode text`:
+- The provider must be OpenAI-compatible (`--provider openai` or default).
+- A chat template must be configured (via `--chat-template` or workflow
+  `chatTemplate`).
+- The Ollama provider does not support text-completion mode.
 
 ## Output Files
 

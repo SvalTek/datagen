@@ -30,13 +30,13 @@ input:
 stages:
   - id: extract_records
     instructions: >
+      Process the {{ pipelineInputRecords | length }} loaded input records.
       Return one JSON array where each item is:
       {
         "id": "string",
         "summary": "short text",
         "turnCount": number
       }
-      Use pipeline input records as source.
     input:
       source: pipeline_input
     constrain:
@@ -59,7 +59,7 @@ stages:
       - extract_records
     parallelism: 8
     instructions: >
-      Normalize one item into:
+      Normalize item {{ currentIterItem.id }} into:
       {
         "id": "...",
         "canonicalSummary": "...",

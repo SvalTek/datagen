@@ -13,8 +13,8 @@ outputDir: ./examples/outputs
 stages:
   - id: judge
     instructions: >
-      initialContext is an array of normalized records.
-      Return JSON object:
+      Review the {{ initialContext | length }} normalized records passed as
+      initialContext. Return JSON object:
       {
         "review": {
           "recommendation": "accept" | "revise",

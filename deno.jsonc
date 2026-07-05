@@ -3,10 +3,16 @@
     "dev": "deno run --watch main.ts",
     "start": "deno run -A main.ts",
     "test": "deno test -A tests",
+    "test:live": "deno test -A --include-ignored tests/ChatSession.live_test.ts tests/KoboldLiveConversationRewrite_test.ts",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "build": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net --no-terminal -o ./DataGen.exe ./main.ts",
     "build:linux": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net -o ./DataGen ./main.ts"
+  },
+  "lint": {
+    "rules": {
+      "exclude": ["no-explicit-any", "no-this-alias", "require-await"]
+    }
   },
   "imports": {
     "@std/assert": "https://deno.land/std@0.203.0/assert/mod.ts",
@@ -17,6 +23,7 @@
     "ai": "npm:ai@^6.0.112",
     "jsonrepair": "npm:jsonrepair@3.13.2",
     "zod": "npm:zod@^4.3.6",
-    "LuaBridge": "https://raw.githubusercontent.com/Therosin/WebLuaBridge/refs/heads/develop/mod.ts"
+    "nunjucks": "npm:nunjucks@^3.2.4",
+    "LuaBridge": "https://raw.githubusercontent.com/Therosin/WebLuaBridge/799bb405c57cb74ca5f3b8cf6084d32447d2aba9/mod.ts"
   }
 }

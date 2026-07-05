@@ -152,8 +152,14 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
     "user",
   ]);
   assertEquals(
+    seenPayloads[0].messages[0].content.startsWith(
+      "Use a dry editorial voice.",
+    ),
+    true,
+  );
+  assertStringIncludes(
     seenPayloads[0].messages[0].content,
-    "Use a dry editorial voice.",
+    "Rewrite Output Rules:",
   );
   assertEquals(seenPayloads[0].messages[1].content, "Hi");
   assertEquals(
@@ -161,6 +167,71 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
       .includes("System:\n"),
     false,
   );
+});
+
+Deno.test("rewriteConversationRecord puts rules and examples in system while history stays in final prompt", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    system: "Use a dry editorial voice.",
+    instructions: "Rewrite the assistant turn.",
+    history: "The user prefers British spelling.",
+    rules: {
+      include: ["Keep proper names unchanged"],
+      exclude: ["Do not add emojis"],
+    },
+    examples: [
+      {
+        input: "Hello",
+        output: "Hello, rewritten",
+      },
+    ],
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+  };
+
+  const result = await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Hello there" },
+      ],
+    },
+    stage,
+    makeSessionFactory(["Hello there, rewritten"], seenPayloads),
+  );
+
+  assertEquals(result.warnings, []);
+  const systemMessage = seenPayloads[0].messages[0].content;
+  const finalPrompt =
+    seenPayloads[0].messages[seenPayloads[0].messages.length - 1].content;
+
+  assertStringIncludes(systemMessage, "Use a dry editorial voice.");
+  assertStringIncludes(
+    systemMessage,
+    "Rules (include):\n- Keep proper names unchanged",
+  );
+  assertStringIncludes(systemMessage, "Rules (exclude):\n- Do not add emojis");
+  assertStringIncludes(systemMessage, "Examples:\nExample 1:");
+  assertStringIncludes(systemMessage, "Rewrite Output Rules:");
+  assertEquals(systemMessage.includes("History:"), false);
+
+  assertStringIncludes(
+    finalPrompt,
+    "History:\nThe user prefers British spelling.",
+  );
+  assertStringIncludes(
+    finalPrompt,
+    "Rewrite Task:\nRewrite the assistant turn.",
+  );
+  assertStringIncludes(finalPrompt, "Current Target Turn:\n[gpt]: Hello there");
+  assertEquals(finalPrompt.includes("Examples:"), false);
+  assertEquals(finalPrompt.includes("Rewrite Output Rules:"), false);
 });
 
 Deno.test("buildConversationRewritePrompt places retry feedback before the final rewrite output rules block", () => {
@@ -296,7 +367,9 @@ Deno.test("rewriteConversationRecord rewrites only target turns and uses prior r
   const secondPrompt =
     seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
       .content;
-  const secondPriorMessages = seenPayloads[1].messages.slice(0, -1);
+  const secondPriorMessages = seenPayloads[1].messages
+    .slice(0, -1)
+    .filter((message) => message.role !== "system");
   assertEquals(
     secondPriorMessages.map((message) => `${message.role}:${message.content}`),
     [

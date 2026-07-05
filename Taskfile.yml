@@ -1,9 +1,6 @@
 # https://taskfile.dev
 
-version: '3'
-
-vars:
-  GREETING: Hello, World!
+version: "3"
 
 tasks:
   default:
@@ -14,4 +11,14 @@ tasks:
 
   install:
     desc: Install Datagen globally from local repo source.
-    cmd: deno install -g -f -n datagen -A main.ts  --config ./deno.jsonc
+    cmd: deno install -g -f -n datagen -A main.ts --config ./deno.jsonc
+
+  uninstall:
+    desc: Uninstall Datagen globally.
+    cmd: deno uninstall -g datagen
+
+  reinstall:
+    desc: Reinstall Datagen globally from local repo source.
+    cmds:
+      - task uninstall
+      - task install

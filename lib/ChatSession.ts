@@ -2,15 +2,19 @@
  * Copyright (C) 2025 Theros
  * GPLv3 or later — see <https://www.gnu.org/licenses/>
  */
-import { generateText, Output, streamText } from "ai";
+import { generateText, type LanguageModel, Output, streamText } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createOllama } from "ai-sdk-ollama";
 import type { ZodType } from "zod";
 import type {
+  ChatTemplateSource,
+  CompletionMode,
+  ModelConfig,
   PipelineProvider,
   PipelineReasoningMode,
   StructuredOutputMode,
 } from "../structures/TaskSchema.ts";
+import { buildChatMessages, renderChatTemplate } from "./ChatTemplate.ts";
 import { parseModelJson } from "./ModelJson.ts";
 
 // ============================================================================
@@ -25,6 +29,16 @@ export interface CompletionSettings {
   min_p?: number;
   think?: boolean;
   reasoning_mode?: PipelineReasoningMode;
+  /** Standard OpenAI / AI SDK stop sequences. */
+  stop?: string[];
+  /** Presence penalty (-2.0 to 2.0). */
+  presencePenalty?: number;
+  /** Frequency penalty (-2.0 to 2.0). */
+  frequencyPenalty?: number;
+  /** Random seed for deterministic sampling (provider-dependent). */
+  seed?: number;
+  /** Max retry count for the AI SDK transport. */
+  maxRetries?: number;
 }
 
 export interface ChatSessionDebugHooks {
@@ -81,6 +95,11 @@ export interface ChatSessionBackendOptions {
   httpReferer?: string;
   xTitle?: string;
   structuredOutputMode?: StructuredOutputMode;
+  completionMode?: CompletionMode;
+  chatTemplate?: string | ChatTemplateSource;
+  workflowDir?: string;
+  /** Ordered list of model configs for fallback. When set, the session tries each config in order on transport errors. */
+  models?: ModelConfig[];
 }
 
 const defaultBackendOptions: Required<
@@ -93,6 +112,14 @@ const defaultBackendOptions: Required<
 function normalizeEndpoint(endpoint?: string): string {
   const value = endpoint?.trim() || defaultBackendOptions.endpoint;
   return value.endsWith("/") ? value : `${value}/`;
+}
+
+function normalizeOpenAICompatibleBaseUrl(endpoint: string): string {
+  const normalized = normalizeEndpoint(endpoint);
+  if (/\/v1\/?$/.test(normalized)) {
+    return normalized.replace(/\/$/, "");
+  }
+  return `${normalized}v1`;
 }
 
 function resolveReasoningMode(
@@ -468,7 +495,8 @@ function resolveChatModel(
     topK?: number;
     minP?: number;
   },
-): unknown {
+): LanguageModel {
+  type ChatModelFactory = (value: string, settings?: unknown) => LanguageModel;
   const provider = backendOptions.provider ?? defaultBackendOptions.provider;
   const endpoint = normalizeEndpoint(backendOptions.endpoint);
   const structuredOutputMode = resolveStructuredOutputMode(
@@ -485,22 +513,36 @@ function resolveChatModel(
     }
     const client = createOpenAICompatible({
       name: "openaiCompatible",
-      baseURL: `${endpoint}v1`,
+      baseURL: normalizeOpenAICompatibleBaseUrl(endpoint),
       apiKey: backendOptions.apiKey?.trim() || undefined,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       supportsStructuredOutputs: structuredOutputMode === "object",
-    } as any);
+    });
 
+    // Text-completion mode uses /v1/completions via completionModel()
+    // to avoid the AI SDK wrapping the already-rendered chat template
+    // in a user message (which would cause double-templating).
+    if (backendOptions.completionMode === "text") {
+      if (
+        typeof (client as { completionModel?: (value: string) => unknown })
+          .completionModel === "function"
+      ) {
+        return (client as { completionModel: (value: string) => unknown })
+          .completionModel(model) as LanguageModel;
+      }
+      throw new Error(
+        "OpenAI-compatible provider does not support completion models for text-completion mode",
+      );
+    }
+
+    // Default chat mode — use standard /v1/chat/completions
     if (
       typeof (client as { chatModel?: (value: string) => unknown })
         .chatModel === "function"
     ) {
       return (client as { chatModel: (value: string) => unknown }).chatModel(
         model,
-      );
-    }
-    if (typeof client === "function") {
-      return (client as (value: string) => unknown)(model);
+      ) as LanguageModel;
     }
     throw new Error(
       "OpenAI-compatible provider could not resolve a chat model",
@@ -508,7 +550,13 @@ function resolveChatModel(
   }
 
   if (provider === "ollama") {
-    const ollamaSettings = (() => {
+    if (backendOptions.completionMode === "text") {
+      throw new Error(
+        "Text-completion mode is not supported with the Ollama provider. Use --provider openai with an OpenAI-compatible backend, or use chat mode (default).",
+      );
+    }
+
+    const ollamaOptions = (() => {
       const options: Record<string, unknown> = {};
       if (completionOptions?.numCtx !== undefined) {
         options.num_ctx = completionOptions.numCtx;
@@ -526,20 +574,24 @@ function resolveChatModel(
     })();
     const client = createOllama({
       baseURL: endpoint,
-    } as any);
-    if (typeof client === "function") {
-      return (client as (value: string, settings?: unknown) => unknown)(
-        model,
-        ollamaSettings,
-      );
+    });
+
+    const ollamaProvider = client as unknown as {
+      chat?: ChatModelFactory;
+      languageModel?: ChatModelFactory;
+      chatModel?: ChatModelFactory;
+    };
+    if (typeof ollamaProvider.chat === "function") {
+      return ollamaProvider.chat(model, ollamaOptions);
     }
-    if (
-      typeof (client as { chatModel?: (value: string) => unknown })
-        .chatModel === "function"
-    ) {
-      return (client as {
-        chatModel: (value: string, settings?: unknown) => unknown;
-      }).chatModel(model, ollamaSettings);
+    if (typeof ollamaProvider.languageModel === "function") {
+      return ollamaProvider.languageModel(model, ollamaOptions);
+    }
+    if (typeof ollamaProvider.chatModel === "function") {
+      return ollamaProvider.chatModel(model, ollamaOptions);
+    }
+    if (typeof client === "function") {
+      return (client as ChatModelFactory)(model, ollamaOptions);
     }
     throw new Error("Ollama provider could not resolve a chat model");
   }
@@ -583,6 +635,20 @@ export async function RequestChatStream(
 // ============================================================================
 // ChatSession
 // ============================================================================
+/**
+ * Returns true for errors that warrant a fallback to the next model config:
+ * HTTP 5xx (server error), HTTP 429 (rate limit), or network-level failures.
+ */
+function isTransportError(error: unknown): boolean {
+  if (error instanceof TypeError) {
+    // fetch() TypeError covers DNS, connect, timeout, and network errors
+    return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  if (/^HTTP (5\d\d|429)/.test(msg)) return true;
+  return false;
+}
+
 export class ChatSession {
   private history: {
     role: "user" | "assistant" | "system";
@@ -591,6 +657,8 @@ export class ChatSession {
   private systemMessage = "";
   private readonly transport?: ChatTransport;
   private readonly backendOptions: ChatSessionBackendOptions;
+  private readonly models: ModelConfig[] = [];
+  // NOTE: model fallback index is local to send()/stream() — not a class field.
 
   constructor(
     private model: string,
@@ -604,13 +672,42 @@ export class ChatSession {
       return;
     }
     this.backendOptions = transportOrBackend ?? {};
+    if (this.backendOptions.models?.length) {
+      this.models = this.backendOptions.models;
+    }
+  }
+
+  /**
+   * Resolve the effective model config for the current fallback index.
+   * Returns the model string and merged backend options for that config.
+   */
+  private resolveModelConfigAtIndex(index: number): {
+    model: string;
+    backendOptions: ChatSessionBackendOptions;
+  } {
+    if (this.models.length === 0) {
+      return { model: this.model, backendOptions: this.backendOptions };
+    }
+    const cfg = this.models[index];
+    return {
+      model: cfg.model,
+      backendOptions: {
+        ...this.backendOptions,
+        provider: cfg.provider ?? this.backendOptions.provider,
+        endpoint: cfg.endpoint ?? this.backendOptions.endpoint,
+      },
+    };
   }
 
   fork(): ChatSession {
     const clone = new ChatSession(
       this.model,
       { ...this.defaultOptions },
-      this.transport ?? { ...this.backendOptions },
+      this.transport ??
+        {
+          ...this.backendOptions,
+          models: this.models.length > 0 ? this.models : undefined,
+        },
       this.debugHooks,
     );
     if (this.systemMessage) {
@@ -648,18 +745,111 @@ export class ChatSession {
       reasoningMode: resolveReasoningMode(
         options.reasoning_mode ?? this.defaultOptions.reasoning_mode,
       ),
+      stopSequences: options.stop ?? this.defaultOptions.stop,
+      presencePenalty: options.presencePenalty ??
+        this.defaultOptions.presencePenalty,
+      frequencyPenalty: options.frequencyPenalty ??
+        this.defaultOptions.frequencyPenalty,
+      seed: options.seed ?? this.defaultOptions.seed,
+      maxRetries: options.maxRetries ?? this.defaultOptions.maxRetries,
     };
   }
 
-  async send(
+  private async buildPromptOrMessages(
+    content: string,
+  ): Promise<{
+    prompt?: string;
+    messages?: Array<
+      { role: "system" | "user" | "assistant"; content: string }
+    >;
+  }> {
+    const completionMode = this.backendOptions.completionMode ?? "chat";
+
+    if (completionMode === "text") {
+      // Build chat messages from history + system + user, render through chat template
+      const chatMessages = buildChatMessages(
+        this.history,
+        this.systemMessage,
+        content,
+      );
+      const rendered = await renderChatTemplate(
+        this.backendOptions.chatTemplate,
+        {
+          messages: chatMessages,
+          addGenerationPrompt: true,
+          workflowDir: this.backendOptions.workflowDir,
+        },
+      );
+      return { prompt: rendered };
+    }
+
+    // Default chat mode — use standard message array
+    const messages = toAiMessages(this.history, this.systemMessage, content);
+    return { messages };
+  }
+
+  private buildAiCallOptions(resolvedOptions: Record<string, unknown>) {
+    const options: {
+      stopSequences?: string[];
+      presencePenalty?: number;
+      frequencyPenalty?: number;
+      seed?: number;
+      maxRetries?: number;
+    } = {};
+
+    if (resolvedOptions.stopSequences !== undefined) {
+      options.stopSequences = resolvedOptions.stopSequences as string[];
+    }
+    if (resolvedOptions.presencePenalty !== undefined) {
+      options.presencePenalty = resolvedOptions.presencePenalty as number;
+    }
+    if (resolvedOptions.frequencyPenalty !== undefined) {
+      options.frequencyPenalty = resolvedOptions.frequencyPenalty as number;
+    }
+    if (resolvedOptions.seed !== undefined) {
+      options.seed = resolvedOptions.seed as number;
+    }
+    if (resolvedOptions.maxRetries !== undefined) {
+      options.maxRetries = resolvedOptions.maxRetries as number;
+    }
+
+    return options;
+  }
+
+  private buildBaseAiParams(
+    model: LanguageModel,
+    resolvedOptions: Record<string, unknown>,
+  ) {
+    return {
+      model,
+      // Datagen workflows are trusted local inputs; keep system messages in
+      // the existing message list shape and opt out of the AI SDK warning.
+      allowSystemInMessages: true,
+      maxOutputTokens: resolvedOptions.maxTokens as number,
+      temperature: resolvedOptions.temperature as number,
+      topP: resolvedOptions.topP as number,
+      ...this.buildAiCallOptions(resolvedOptions),
+    };
+  }
+
+  private async trySend(
     content: string,
     options: CompletionSettings = {},
-    internalOptions: { useStreamingTextSend?: boolean } = {},
+    internalOptions: { useStreamingTextSend?: boolean; modelIndex?: number } =
+      {},
   ): Promise<string> {
-    const messages = this.buildMessages(content);
+    const modelIndex = internalOptions.modelIndex ?? 0;
     const resolvedOptions = this.resolveEffectiveOptions(options);
+    const { prompt: textPrompt, messages } = await this.buildPromptOrMessages(
+      content,
+    );
 
     if (this.transport) {
+      if (!messages) {
+        throw new Error(
+          "Text-completion mode is not supported with the legacy transport backend. Use an AI SDK provider instead.",
+        );
+      }
       const res = await this.transport.request(
         applyReasoningFields(
           {
@@ -698,27 +888,36 @@ export class ChatSession {
       return reply;
     }
 
+    const modelConfig = this.resolveModelConfigAtIndex(modelIndex);
     const modelInstance = resolveChatModel(
-      this.model,
-      this.backendOptions,
+      modelConfig.model,
+      modelConfig.backendOptions,
       resolvedOptions,
     );
-    const providerOptions = this.backendOptions.provider === "openai"
+    const providerOptions = modelConfig.backendOptions.provider === "openai"
       ? buildOpenAICompatibleProviderOptions(resolvedOptions)
       : undefined;
+
+    const baseAiParams = this.buildBaseAiParams(
+      modelInstance,
+      resolvedOptions,
+    );
+
+    // Build the AI SDK call object conditionally for prompt vs messages mode.
+    // We use a Record<string, unknown> spread to work around the AI SDK's
+    // strict discriminated union on ModelMessage — the messages array from
+    // buildPromptOrMessages carries the specific roles we need at runtime.
+    const callParams: Record<string, unknown> = {
+      ...baseAiParams,
+      ...(providerOptions !== undefined ? { providerOptions } : {}),
+      ...(textPrompt !== undefined ? { prompt: textPrompt } : { messages }),
+    };
+
     if (
       (internalOptions.useStreamingTextSend ?? true) &&
-      shouldUseStreamingTextSend(this.backendOptions, resolvedOptions)
+      shouldUseStreamingTextSend(modelConfig.backendOptions, resolvedOptions)
     ) {
-      const result = streamText({
-        model: modelInstance as any,
-        messages,
-        maxOutputTokens: resolvedOptions.maxTokens,
-        temperature: resolvedOptions.temperature,
-        topP: resolvedOptions.topP,
-        providerOptions,
-        onError: () => {},
-      });
+      const result = streamText(callParams as any);
 
       let reply = "";
       for await (const part of result.fullStream) {
@@ -738,14 +937,7 @@ export class ChatSession {
       return reply;
     }
 
-    const res = await generateText({
-      model: modelInstance as any,
-      messages,
-      maxOutputTokens: resolvedOptions.maxTokens,
-      temperature: resolvedOptions.temperature,
-      topP: resolvedOptions.topP,
-      providerOptions,
-    });
+    const res = await generateText(callParams as any);
 
     const shouldUseReasoning = shouldUseReasoningSideChannel(resolvedOptions);
     const thoughts = shouldUseReasoning
@@ -763,6 +955,31 @@ export class ChatSession {
     return reply;
   }
 
+  async send(
+    content: string,
+    options: CompletionSettings = {},
+    internalOptions: { useStreamingTextSend?: boolean } = {},
+  ): Promise<string> {
+    const maxModels = Math.max(1, this.models.length);
+
+    for (let modelIndex = 0; modelIndex < maxModels; modelIndex++) {
+      try {
+        return await this.trySend(content, options, {
+          ...internalOptions,
+          modelIndex,
+        });
+      } catch (error) {
+        const hasNext = modelIndex + 1 < maxModels;
+        if (hasNext && isTransportError(error)) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw new Error("send() failed: no model configs available to try");
+  }
+
   async sendStructured<T>(
     content: string,
     schema: ZodType<T>,
@@ -776,6 +993,12 @@ export class ChatSession {
       if (structuredOutputMode === "object") {
         throw new StructuredOutputError(
           "Structured output mode 'object' is not supported with transport-backed ChatSession instances",
+        );
+      }
+
+      if (this.backendOptions.completionMode === "text") {
+        throw new StructuredOutputError(
+          "Text-completion mode is not supported with the legacy transport backend. Use an AI SDK provider instead.",
         );
       }
 
@@ -838,27 +1061,39 @@ export class ChatSession {
       return validateStructuredOutput(parsed, schema, normalizedRaw);
     }
 
-    const messages = this.buildMessages(content);
+    const { prompt: textPrompt, messages } = await this
+      .buildPromptOrMessages(
+        content,
+      );
     const resolvedOptions = this.resolveEffectiveOptions(options);
+    const modelConfig = this.resolveModelConfigAtIndex(0);
     const modelInstance = resolveChatModel(
-      this.model,
-      this.backendOptions,
+      modelConfig.model,
+      modelConfig.backendOptions,
       resolvedOptions,
     );
-    const providerOptions = this.backendOptions.provider === "openai"
+    const providerOptions = modelConfig.backendOptions.provider === "openai"
       ? buildOpenAICompatibleProviderOptions(resolvedOptions)
       : undefined;
+
+    const baseAiParams = this.buildBaseAiParams(
+      modelInstance,
+      resolvedOptions,
+    );
+
     if (structuredOutputMode === "object") {
       try {
+        if (textPrompt !== undefined) {
+          throw new StructuredOutputError(
+            "Structured output mode 'object' is not supported in text-completion mode",
+          );
+        }
         const res = await generateText({
-          model: modelInstance as any,
-          messages,
-          maxOutputTokens: resolvedOptions.maxTokens,
-          temperature: resolvedOptions.temperature,
-          topP: resolvedOptions.topP,
-          providerOptions,
+          ...baseAiParams,
+          ...(providerOptions !== undefined ? { providerOptions } : {}),
+          ...(textPrompt !== undefined ? { prompt: textPrompt } : { messages }),
           output: Output.object({ schema }),
-        });
+        } as any);
 
         const shouldUseReasoning = shouldUseReasoningSideChannel(
           resolvedOptions,
@@ -872,7 +1107,7 @@ export class ChatSession {
           this.debugHooks.onThoughts?.(thoughts);
         }
 
-        const output = (res as { output: T }).output;
+        const output = (res as unknown as { output: T }).output;
         this.add("user", content);
         this.add("assistant", JSON.stringify(output));
         return output;
@@ -885,15 +1120,36 @@ export class ChatSession {
       structuredOutputMode === "json" || structuredOutputMode === "json-array"
     ) {
       try {
+        if (textPrompt !== undefined) {
+          const res = await generateText({
+            ...baseAiParams,
+            ...(providerOptions !== undefined ? { providerOptions } : {}),
+            ...(textPrompt !== undefined
+              ? { prompt: textPrompt }
+              : { messages }),
+            output: Output.json(),
+          } as any);
+          const rawOutput = (res.text ?? "").trim();
+          const normalizedRawOutput = structuredOutputMode === "json-array"
+            ? stripOuterJsonArray(rawOutput)
+            : rawOutput;
+          const parsedOutput = parseModelJson(normalizedRawOutput);
+          const validated = validateStructuredOutput(
+            parsedOutput,
+            schema,
+            normalizedRawOutput,
+          );
+          this.add("user", content);
+          this.add("assistant", rawOutput);
+          return validated;
+        }
+
         const res = await generateText({
-          model: modelInstance as any,
-          messages,
-          maxOutputTokens: resolvedOptions.maxTokens,
-          temperature: resolvedOptions.temperature,
-          topP: resolvedOptions.topP,
-          providerOptions,
+          ...baseAiParams,
+          ...(providerOptions !== undefined ? { providerOptions } : {}),
+          ...(textPrompt !== undefined ? { prompt: textPrompt } : { messages }),
           output: Output.json(),
-        });
+        } as any);
 
         const shouldUseReasoning = shouldUseReasoningSideChannel(
           resolvedOptions,
@@ -942,16 +1198,24 @@ export class ChatSession {
     return validateStructuredOutput(parsed, schema, raw);
   }
 
-  async stream(
+  private async tryStream(
     content: string,
-    options: CompletionSettings = {},
+    options: CompletionSettings,
     onToken: (token: string) => void,
+    modelIndex = 0,
   ): Promise<void> {
-    const messages = this.buildMessages(content);
     const resolvedOptions = this.resolveEffectiveOptions(options);
+    const { prompt: textPrompt, messages } = await this.buildPromptOrMessages(
+      content,
+    );
     let assistantReply = "";
 
     if (this.transport) {
+      if (!messages) {
+        throw new Error(
+          "Text-completion mode is not supported with the legacy transport backend. Use an AI SDK provider instead.",
+        );
+      }
       if (this.transport.stream) {
         await this.transport.stream(
           applyReasoningFields(
@@ -985,23 +1249,29 @@ export class ChatSession {
       return;
     }
 
+    const modelConfig = this.resolveModelConfigAtIndex(modelIndex);
     const modelInstance = resolveChatModel(
-      this.model,
-      this.backendOptions,
+      modelConfig.model,
+      modelConfig.backendOptions,
       resolvedOptions,
     );
-    const providerOptions = this.backendOptions.provider === "openai"
+    const providerOptions = modelConfig.backendOptions.provider === "openai"
       ? buildOpenAICompatibleProviderOptions(resolvedOptions)
       : undefined;
+
+    const baseAiParams = this.buildBaseAiParams(
+      modelInstance,
+      resolvedOptions,
+    );
+    // Build the AI SDK call object conditionally for prompt vs messages mode.
+    // We use a targeted as any cast because the AI SDK's internal parameter
+    // types (GenerateTextParams, StreamTextParams) are not exported,
+    // preventing fully typed object construction without some coercion.
     const result = streamText({
-      model: modelInstance as any,
-      messages,
-      maxOutputTokens: resolvedOptions.maxTokens,
-      temperature: resolvedOptions.temperature,
-      topP: resolvedOptions.topP,
-      providerOptions,
-      onError: () => {},
-    });
+      ...baseAiParams,
+      ...(providerOptions !== undefined ? { providerOptions } : {}),
+      ...(textPrompt !== undefined ? { prompt: textPrompt } : { messages }),
+    } as any);
 
     for await (const part of result.fullStream) {
       if (part.type === "text-delta") {
@@ -1018,6 +1288,27 @@ export class ChatSession {
 
     this.add("user", content);
     this.add("assistant", assistantReply);
+  }
+
+  async stream(
+    content: string,
+    options: CompletionSettings = {},
+    onToken: (token: string) => void,
+  ): Promise<void> {
+    const maxModels = Math.max(1, this.models.length);
+
+    for (let modelIndex = 0; modelIndex < maxModels; modelIndex++) {
+      try {
+        await this.tryStream(content, options, onToken, modelIndex);
+        return;
+      } catch (error) {
+        const hasNext = modelIndex + 1 < maxModels;
+        if (hasNext && isTransportError(error)) {
+          continue;
+        }
+        throw error;
+      }
+    }
   }
 }
 

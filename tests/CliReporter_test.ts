@@ -16,7 +16,7 @@ function makeReporter(
   const rawStdout: string[] = [];
   const rawStderr: string[] = [];
   let nextTimerId = 1;
-  const intervals = new Map<number, () => void>();
+  const intervals = new Map<unknown, () => void>();
   const reporter = new CliReporter(options, {
     writeStdoutLine: (line) => stdout.push(line),
     writeStderrLine: (line) => stderr.push(line),

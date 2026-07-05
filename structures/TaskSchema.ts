@@ -21,6 +21,12 @@ import { z } from "zod";
 export type PipelineReasoningMode = "off" | "think" | "openai";
 export type PipelineProvider = "openai" | "ollama";
 export type StructuredOutputMode = "object" | "json" | "json-array" | "off";
+export type CompletionMode = "chat" | "text";
+
+export type ChatTemplateSource =
+  | { source: "inline"; code: string }
+  | { source: "file"; filePath: string }
+  | { source: "named"; name: string };
 
 export interface TurnExample {
   /** The input for the example, which can be a string or an array of strings. */
@@ -38,6 +44,8 @@ export interface Stage {
   id?: string;
   /** OPTIONAL: The description of the stage. */
   description?: string;
+  /** OPTIONAL: Per-stage model override. References a model name from pipeline.models or a raw model string. */
+  model?: string;
   /** The instructions for the stage. */
   instructions: string;
 
@@ -83,6 +91,8 @@ export interface Stage {
     notEquals?: unknown;
     any?: unknown[];
     notAny?: unknown[];
+    /** OPTIONAL: When true, path lookup failures throw an error instead of silently skipping. Defaults to false. */
+    strict?: boolean;
   };
   /** OPTIONAL: Per-stage parallelism for iter and record_transform. Defaults to 1. */
   parallelism?: number;
@@ -334,6 +344,8 @@ export interface PipelineDocument {
   description?: string;
   /** OPTIONAL: Default model for this pipeline run. */
   model?: string;
+  /** OPTIONAL: Multi-model configs for fallback and per-stage model selection. */
+  models?: ModelConfig[];
   /** OPTIONAL: OpenAI-compatible base endpoint for this pipeline run. */
   endpoint?: string;
   /** OPTIONAL: Provider selection. Defaults to openai when omitted. */
@@ -342,6 +354,10 @@ export interface PipelineDocument {
   structuredOutputMode?: StructuredOutputMode;
   /** OPTIONAL: Transport-level reasoning protocol. Defaults to off when omitted. */
   reasoningMode?: PipelineReasoningMode;
+  /** OPTIONAL: Completion mode. 'chat' sends messages as arrays, 'text' renders via chat template and sends as prompt string. Defaults to 'chat' when omitted. */
+  completionMode?: CompletionMode;
+  /** OPTIONAL: Chat template configuration for rendering messages. Can be a built-in name ('chatml', 'llama3', 'mistral'), an inline template string, or an object config. */
+  chatTemplate?: string | ChatTemplateSource;
   /** OPTIONAL: Environment variable name containing an API key for the endpoint. */
   apiKeyEnv?: string;
   /** OPTIONAL: HTTP-Referer header value for OpenAI-compatible provider attribution. */
@@ -398,6 +414,7 @@ const StageWhenSchema = z.object({
   notEquals: z.unknown().optional(),
   any: z.array(z.unknown()).min(1).optional(),
   notAny: z.array(z.unknown()).min(1).optional(),
+  strict: z.boolean().optional(),
 }).strict().superRefine((value, ctx) => {
   const operatorCount = Number(value.equals !== undefined) +
     Number(value.notEquals !== undefined) +
@@ -828,6 +845,7 @@ export const StageSchema = z.object({
   name: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
   description: z.string().optional(),
+  model: z.string().min(1).optional(),
   instructions: z.string().min(1),
   system: z.string().optional(),
   rules: StageRulesSchema,
@@ -911,16 +929,45 @@ export const PipelineInputSchema = z.object({
   remap: InputRemapSchema.optional(),
 }).strict();
 
+export const ChatTemplateSourceSchema: z.ZodType<ChatTemplateSource> = z.discriminatedUnion("source", [
+  z.object({ source: z.literal("inline"), code: z.string().min(1) }).strict(),
+  z.object({ source: z.literal("file"), filePath: z.string().min(1) }).strict(),
+  z.object({ source: z.literal("named"), name: z.string().min(1) }).strict(),
+]);
+
+// ============================================================================
+// Model Config for multi-model / fallback support
+// ============================================================================
+
+export interface ModelConfig {
+  name?: string;
+  model: string;
+  provider?: PipelineProvider;
+  endpoint?: string;
+  apiKeyEnv?: string;
+}
+
+export const ModelConfigSchema = z.object({
+  name: z.string().min(1).optional(),
+  model: z.string().min(1),
+  provider: z.enum(["openai", "ollama"]).optional(),
+  endpoint: z.string().min(1).optional(),
+  apiKeyEnv: z.string().min(1).optional(),
+}).strict();
+
 export const PipelineDocumentSchema = z.object({
   version: z.union([z.string(), z.number()]).optional(),
   name: z.string().optional(),
   description: z.string().optional(),
   model: z.string().min(1).optional(),
+  models: z.array(ModelConfigSchema).optional(),
   endpoint: z.string().min(1).optional(),
   provider: z.enum(["openai", "ollama"]).optional(),
   structuredOutputMode: z.enum(["object", "json", "json-array", "off"])
     .optional(),
   reasoningMode: z.enum(["off", "think", "openai"]).optional(),
+  completionMode: z.enum(["chat", "text"]).optional(),
+  chatTemplate: z.union([z.string().min(1), ChatTemplateSourceSchema]).optional(),
   apiKeyEnv: z.string().min(1).optional(),
   httpReferer: z.string().min(1).optional(),
   xTitle: z.string().min(1).optional(),

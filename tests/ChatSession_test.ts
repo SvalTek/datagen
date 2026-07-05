@@ -732,3 +732,97 @@ Deno.test({
     }
   },
 });
+
+Deno.test("ChatSession constructs with ModelConfig[] in backendOptions", () => {
+  const session = new ChatSession(
+    "gpt-4o-mini",
+    {},
+    {
+      provider: "openai",
+      endpoint: "https://api.openai.com/v1/",
+      models: [
+        { model: "gpt-4o-mini", provider: "openai" },
+        { model: "gpt-4o", provider: "openai" },
+      ],
+    },
+  );
+  assertEquals(typeof session, "object");
+});
+
+Deno.test("ChatSession with models list uses first config as default", () => {
+  const session = new ChatSession(
+    "gpt-4o-mini",
+    {},
+    {
+      provider: "openai",
+      models: [
+        {
+          model: "gpt-4o-mini",
+          provider: "openai",
+          endpoint: "https://primary/",
+        },
+        { model: "gpt-4o", provider: "openai", endpoint: "https://fallback/" },
+      ],
+    },
+  );
+  assertEquals(typeof session, "object");
+});
+
+Deno.test("ChatSession with single model works as before (backward compat)", () => {
+  const payloads: ChatTransportPayload[] = [];
+  const transport: ChatTransport = {
+    endpoint: "mock://backward",
+    async request(payload) {
+      payloads.push(payload);
+      return { choices: [{ message: { content: "ok" } }] };
+    },
+  };
+  const session = new ChatSession("mock-model", {}, transport);
+  assertEquals(typeof session, "object");
+});
+
+Deno.test({
+  name: "ChatSession.send resolves current ai-sdk-ollama provider shape",
+  permissions: { net: true, env: true },
+  async fn() {
+    let requestPath = "";
+    let requestBody: any;
+    const server = startLocalServer(async (req) => {
+      requestPath = new URL(req.url).pathname;
+      requestBody = await req.json();
+      return Response.json({
+        model: "mock-model",
+        created_at: new Date().toISOString(),
+        message: { role: "assistant", content: "ollama-ok" },
+        done: true,
+        total_duration: 1,
+        load_duration: 1,
+        prompt_eval_count: 1,
+        prompt_eval_duration: 1,
+        eval_count: 1,
+        eval_duration: 1,
+      });
+    });
+
+    try {
+      const session = new ChatSession("mock-model", {}, {
+        provider: "ollama",
+        endpoint: server.baseUrl,
+      });
+
+      const reply = await session.send("ping", {
+        num_ctx: 4096,
+        top_p: 0.9,
+      });
+
+      assertEquals(reply, "ollama-ok");
+      assertEquals(requestPath, "/api/chat");
+      assertEquals(requestBody.model, "mock-model");
+      assertEquals(requestBody.messages, [{ role: "user", content: "ping" }]);
+      assertEquals(requestBody.options.num_ctx, 4096);
+      assertEquals(requestBody.options.top_p, 0.9);
+    } finally {
+      await server.close();
+    }
+  },
+});

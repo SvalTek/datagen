@@ -16,6 +16,7 @@ import {
 import { parseModelJson } from "./ModelJson.ts";
 import { getValueAtPath } from "./ObjectPath.ts";
 import { executeLuaStage } from "./LuaStageRuntime.ts";
+import { renderStageField } from "./ChatTemplate.ts";
 
 export type StageExecutionErrorKind =
   | "invalid_json"
@@ -27,7 +28,8 @@ export type StageExecutionErrorKind =
   | "lua_script_load_failed"
   | "constrain_mismatch"
   | "validator_mismatch"
-  | "model_call_failed";
+  | "model_call_failed"
+  | "interrupted";
 
 export interface StageExecutionError {
   kind: StageExecutionErrorKind;
@@ -166,6 +168,7 @@ export interface StageExecutionEngineConfig {
   workflowPath?: string;
   luaRuntimeDefaults?: LuaRuntimeOptionsInput;
   chatSession?: ChatSession;
+  createStageChatSession?: (stage: StageInput) => ChatSession;
   completionOptions?: CompletionSettings;
   globalParallelism?: number;
   progress?: {
@@ -298,7 +301,13 @@ function evaluateStageWhen(
       initialContext: context.initialContext,
       outputsByStage: context.outputsByStage,
     }, stage.when.path);
-  } catch {
+  } catch (error) {
+    if (stage.when.strict) {
+      throw new Error(
+        `when path '${stage.when.path}' does not exist` +
+          (error instanceof Error ? `: ${error.message}` : ""),
+      );
+    }
     return false;
   }
 
@@ -355,7 +364,7 @@ function toValidatorWarning(
   };
 }
 
-export function buildStagePrompt(
+export async function buildStagePrompt(
   stage: StageInput,
   context: {
     initialContext?: unknown;
@@ -364,22 +373,37 @@ export function buildStagePrompt(
       stageIdentifier: string;
       output: unknown;
     }>;
+    pipelineInputRecords?: unknown[];
+    stage?: { identifier: string; index: number };
   },
-): string {
+): Promise<string> {
   const sections: string[] = [];
 
-  sections.push(`Instructions:\n${stage.instructions.trim()}`);
+  const instructions = await renderStageField(
+    stage.instructions.trim(),
+    context,
+  );
+  sections.push(`Instructions:\n${instructions}`);
 
   if (stage.rules?.include?.length) {
-    sections.push(`Rules (include):\n${toBulletList(stage.rules.include)}`);
+    const rendered = await Promise.all(
+      stage.rules.include.map((r) => renderStageField(r, context)),
+    );
+    sections.push(`Rules (include):\n${toBulletList(rendered)}`);
   }
 
   if (stage.rules?.exclude?.length) {
-    sections.push(`Rules (exclude):\n${toBulletList(stage.rules.exclude)}`);
+    const rendered = await Promise.all(
+      stage.rules.exclude.map((r) => renderStageField(r, context)),
+    );
+    sections.push(`Rules (exclude):\n${toBulletList(rendered)}`);
   }
 
-  if (stage.history?.trim()) {
-    sections.push(`History:\n${stage.history.trim()}`);
+  const history = stage.history?.trim()
+    ? await renderStageField(stage.history.trim(), context)
+    : "";
+  if (history) {
+    sections.push(`History:\n${history}`);
   }
 
   if (stage.examples?.length) {
@@ -397,6 +421,14 @@ export function buildStagePrompt(
     sections.push(
       `Initial Context (JSON):\n${
         JSON.stringify(context.initialContext, null, 2)
+      }`,
+    );
+  }
+
+  if (context.pipelineInputRecords !== undefined) {
+    sections.push(
+      `Pipeline Input Records (JSON):\n${
+        JSON.stringify(context.pipelineInputRecords, null, 2)
       }`,
     );
   }
@@ -431,6 +463,7 @@ export function buildStagePrompt(
 
 export class StageExecutionEngine {
   private readonly chatSession: ChatSession;
+  private readonly createStageChatSession?: (stage: StageInput) => ChatSession;
   private readonly completionOptions?: CompletionSettings;
   private readonly globalParallelism: number;
   private readonly workflowPath: string;
@@ -444,6 +477,7 @@ export class StageExecutionEngine {
 
   constructor(config: StageExecutionEngineConfig) {
     this.chatSession = config.chatSession ?? new ChatSession(config.model);
+    this.createStageChatSession = config.createStageChatSession;
     this.workflowPath = config.workflowPath ?? ".";
     this.luaRuntimeDefaults = config.luaRuntimeDefaults;
     this.completionOptions = config.completionOptions;
@@ -485,8 +519,10 @@ export class StageExecutionEngine {
     return Math.max(1, Math.min(stageParallelism, this.globalParallelism));
   }
 
-  private createIsolatedStageSession(): ChatSession {
-    const session = this.chatSession.fork();
+  private createIsolatedStageSession(stage?: StageInput): ChatSession {
+    const session = stage && stage.model?.trim() && this.createStageChatSession
+      ? this.createStageChatSession(stage)
+      : this.chatSession.fork();
     session.clearHistory();
     return session;
   }
@@ -540,6 +576,7 @@ export class StageExecutionEngine {
       initialContext?: unknown;
       currentIterItem?: unknown;
       priorStageOutputs: Array<{ stageIdentifier: string; output: unknown }>;
+      pipelineInputRecords?: unknown[];
     },
     expectObjectOutput: boolean,
     promptFeedbackAppendix?: string,
@@ -557,7 +594,7 @@ export class StageExecutionEngine {
       error: StageExecutionError;
     }
   > {
-    const prompt = buildStagePrompt(stage, inputContextSnapshot);
+    const prompt = await buildStagePrompt(stage, inputContextSnapshot);
     const finalPrompt = promptFeedbackAppendix?.trim()
       ? `${prompt}\n\n${promptFeedbackAppendix.trim()}`
       : prompt;
@@ -568,9 +605,13 @@ export class StageExecutionEngine {
 
     let rawModelOutput: string | undefined;
     let parsedJsonOutput: unknown;
-    const stageSession = this.createIsolatedStageSession();
+    const stageSession = this.createIsolatedStageSession(stage);
     if (stage.system?.trim()) {
-      stageSession.setSystemMessage(stage.system.trim());
+      const rendered = await renderStageField(
+        stage.system.trim(),
+        inputContextSnapshot,
+      );
+      stageSession.setSystemMessage(rendered);
     }
 
     if (stage.constrain) {
@@ -825,6 +866,7 @@ export class StageExecutionEngine {
       initialContext?: unknown;
       currentIterItem?: unknown;
       priorStageOutputs: Array<{ stageIdentifier: string; output: unknown }>;
+      pipelineInputRecords?: unknown[];
     },
     expectObjectOutput: boolean,
   ): Promise<
@@ -1426,10 +1468,21 @@ export class StageExecutionEngine {
       }
 
       if (mode === "batch") {
-        const inputContextSnapshot = {
-          initialContext,
-          priorStageOutputs: [...priorStageOutputs],
-        };
+        const source = stage.input?.source ??
+          (index === 0 ? "pipeline_input" : "previous_stage");
+
+        const inputContextSnapshot = source === "pipeline_input"
+          ? {
+            initialContext,
+            priorStageOutputs: [],
+            pipelineInputRecords: pipelineInputRecords ?? undefined,
+            stage: { identifier, index },
+          }
+          : {
+            initialContext,
+            priorStageOutputs: [...priorStageOutputs],
+            stage: { identifier, index },
+          };
 
         const run = await this.callStageOnce(
           stage,
@@ -1539,6 +1592,8 @@ export class StageExecutionEngine {
             stageInput,
             stageIdentifier: identifier,
             stageIndex: index,
+            pipelineInputRecords: pipelineInputRecords ?? undefined,
+            stage: { identifier, index },
           },
           llmRequest: async (prompt, options) => {
             const resolvedOptions: CompletionSettings = {
@@ -1546,9 +1601,23 @@ export class StageExecutionEngine {
               think: stage.reasoning ?? false,
               ...options,
             };
-            const session = this.createIsolatedStageSession();
+            const session = this.createIsolatedStageSession(stage);
             if (stage.system?.trim()) {
-              session.setSystemMessage(stage.system.trim());
+              const priorStageOutputs = Object.entries(outputsByStage)
+                .map(([stageIdentifier, output]) => ({
+                  stageIdentifier,
+                  output,
+                }));
+              const rendered = await renderStageField(
+                stage.system.trim(),
+                {
+                  initialContext,
+                  priorStageOutputs,
+                  pipelineInputRecords: pipelineInputRecords ?? undefined,
+                  stage: { identifier, index },
+                },
+              );
+              session.setSystemMessage(rendered);
             }
             return await session.send(prompt, resolvedOptions);
           },
@@ -1950,16 +2019,21 @@ export class StageExecutionEngine {
               initialContext,
               currentIterItem: currentRecord,
               priorStageOutputs: [...priorStageOutputs],
+              pipelineInputRecords: pipelineInputRecords ?? undefined,
+              stage: { identifier, index },
             };
 
             try {
               const rewriteResult = await rewriteConversationRecord(
                 currentRecord,
                 stage,
-                () => this.chatSession.fork(),
+                () => this.createIsolatedStageSession(stage),
                 this.completionOptions,
                 this.workflowPath,
                 this.luaRuntimeDefaults,
+                initialContext,
+                outputsByStage,
+                pipelineInputRecords,
               );
               const recordValidationResult = validateStageValue(
                 rewriteResult.record,
@@ -2343,6 +2417,8 @@ export class StageExecutionEngine {
                 output: currentIterItem,
               },
             ],
+            pipelineInputRecords: pipelineInputRecords ?? undefined,
+            stage: { identifier, index },
           };
           const run = await this.callStageWithRetry(
             stage,

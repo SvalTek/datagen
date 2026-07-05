@@ -3,7 +3,7 @@ import type {
   InputRemap,
   PrefixedStringArrayRemap,
 } from "../structures/TaskSchema.ts";
-import { getValueAtPath } from "./ObjectPath.ts";
+import { getValueAtPath, setValueAtPathCloneOrCreate } from "./ObjectPath.ts";
 
 export class InputDatasetRemapError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -12,58 +12,16 @@ export class InputDatasetRemapError extends Error {
   }
 }
 
-function splitPath(path: string): string[] {
-  return path.split(".").map((segment) => segment.trim()).filter(Boolean);
-}
-
-function setValueAtPathCloneOrCreate<T>(
-  root: T,
-  path: string,
-  value: unknown,
-): T {
-  const clone = structuredClone(root);
-  const parts = splitPath(path);
-
-  if (parts.length === 0) {
-    return value as T;
-  }
-
-  let current: unknown = clone;
-  for (let index = 0; index < parts.length - 1; index++) {
-    const part = parts[index];
-    if (!current || typeof current !== "object" || Array.isArray(current)) {
-      throw new Error(`Path '${path}' is not traversable at '${part}'`);
-    }
-
-    const currentObject = current as Record<string, unknown>;
-    const next = currentObject[part];
-    if (next === undefined) {
-      currentObject[part] = {};
-      current = currentObject[part];
-      continue;
-    }
-
-    if (!next || typeof next !== "object" || Array.isArray(next)) {
-      throw new Error(`Path '${path}' is not traversable at '${part}'`);
-    }
-
-    current = next;
-  }
-
-  const lastPart = parts[parts.length - 1];
-  if (!current || typeof current !== "object" || Array.isArray(current)) {
-    throw new Error(`Path '${path}' is not traversable at '${lastPart}'`);
-  }
-
-  (current as Record<string, unknown>)[lastPart] = value;
-  return clone;
-}
-
-function formatRecordError(recordIndex: number, message: string): InputDatasetRemapError {
+function formatRecordError(
+  recordIndex: number,
+  message: string,
+): InputDatasetRemapError {
   return new InputDatasetRemapError(`Record ${recordIndex} ${message}`);
 }
 
-function mapPrefixedRole(prefixes: PrefixedStringArrayRemap["prefixes"]): Array<{
+function mapPrefixedRole(
+  prefixes: PrefixedStringArrayRemap["prefixes"],
+): Array<{
   sourcePrefix: string;
   outputRole: string;
 }> {
@@ -163,13 +121,22 @@ function getRequiredStringField(
 ): string {
   const value = record[fieldName];
   if (value === undefined) {
-    throw formatRecordError(recordIndex, `is missing required Alpaca field '${fieldName}'`);
+    throw formatRecordError(
+      recordIndex,
+      `is missing required Alpaca field '${fieldName}'`,
+    );
   }
   if (typeof value !== "string") {
-    throw formatRecordError(recordIndex, `field '${fieldName}' must be a string`);
+    throw formatRecordError(
+      recordIndex,
+      `field '${fieldName}' must be a string`,
+    );
   }
   if (!allowEmpty && value.trim().length === 0) {
-    throw formatRecordError(recordIndex, `field '${fieldName}' must not be empty`);
+    throw formatRecordError(
+      recordIndex,
+      `field '${fieldName}' must not be empty`,
+    );
   }
   return value;
 }
@@ -206,7 +173,10 @@ function remapAlpacaRecord(
 
   const inputValue = recordObject[inputField];
   if (inputValue !== undefined && typeof inputValue !== "string") {
-    throw formatRecordError(recordIndex, `field '${inputField}' must be a string`);
+    throw formatRecordError(
+      recordIndex,
+      `field '${inputField}' must be a string`,
+    );
   }
 
   const input = typeof inputValue === "string" ? inputValue : "";

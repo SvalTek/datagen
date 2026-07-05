@@ -1,5 +1,6 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { relative } from "@std/path";
+import { executeWorkflowFile } from "../lib/WorkflowRuntime.ts";
 
 function startLocalServer(
   handler: (req: Request) => Response | Promise<Response>,
@@ -1291,6 +1292,119 @@ stages:
         "<reasoning>One</reasoning>\nHello",
       );
       assertEquals(outputLines[1].conversations[1].value, "Original");
+    } finally {
+      await server.close();
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(inputPath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeWorkflowFile handles abort during streaming record_transform and writes partial report",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    const abortController = new AbortController();
+    let callIndex = 0;
+    const server = startLocalServer(async () => {
+      callIndex++;
+      if (callIndex === 1) {
+        queueMicrotask(() => abortController.abort());
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content:
+                `<reasoning>${callIndex}</reasoning>\nRewritten ${callIndex}`,
+            },
+          },
+        ],
+      });
+    });
+
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const inputPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-sigint-",
+    });
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        [
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Hi" },
+              { from: "gpt", value: "Hello" },
+            ],
+          }),
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Hi again" },
+              { from: "gpt", value: "Original" },
+            ],
+          }),
+        ].join("\n"),
+      );
+
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: sigint-stream-run
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turns
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles:
+        - gpt
+`,
+      );
+
+      const run = await executeWorkflowFile({
+        pipelinePath,
+        overrides: {
+          checkpointEvery: 1,
+        },
+        abortSignal: abortController.signal,
+      });
+      const report = JSON.parse(
+        await Deno.readTextFile(`${outputDir}/sigint-stream-run.report.json`),
+      );
+      const checkpoint = JSON.parse(
+        await Deno.readTextFile(
+          `${outputDir}/sigint-stream-run.checkpoint.json`,
+        ),
+      );
+      const outputText = await Deno.readTextFile(
+        `${outputDir}/sigint-stream-run.jsonl`,
+      );
+      const outputLines = outputText.trim().split(/\r?\n/);
+
+      assertEquals(run.result.failedStage?.error.kind, "interrupted");
+      assertEquals(report.ok, false);
+      assertEquals(report.processedCount, 1);
+      assertEquals(report.result.failedStage.error.kind, "interrupted");
+      assertEquals(report.result.outputsByStage.rewrite.processedCount, 1);
+      assertEquals(report.result.outputsByStage.rewrite.interrupted, true);
+      assertEquals(checkpoint.nextRecordOffset, 1);
+      assertEquals(outputLines.length, 1);
+      assertStringIncludes(outputLines[0], "Rewritten 1");
+      assertEquals(callIndex, 1);
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -2838,7 +2952,7 @@ stages:
         stderr: "piped",
       }).output();
       const secondReport = JSON.parse(
-        new TextDecoder().decode(secondRun.stdout).trim(),
+        await Deno.readTextFile(`${outputDir}/stream-resume-run.report.json`),
       );
       const secondOutputLines = (await Deno.readTextFile(outputPath)).trim()
         .split("\n");
@@ -2960,6 +3074,472 @@ stages:
       await Deno.remove(pipelinePath).catch(() => {});
       await Deno.remove(inputPath).catch(() => {});
       await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts rejects resume when checkpoint output path differs",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    let callIndex = 0;
+    const server = startLocalServer(async () => {
+      callIndex++;
+      return Response.json({
+        choices: [{
+          message: {
+            content: `rewritten-${callIndex}`,
+          },
+        }],
+      });
+    });
+
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const inputPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-resume-output-",
+    });
+    const otherOutputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-resume-other-",
+    });
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        JSON.stringify({
+          conversations: [
+            { from: "human", value: "Hi" },
+            { from: "gpt", value: "Original" },
+          ],
+        }),
+      );
+
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: resume-output-path
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turns
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles:
+        - gpt
+`,
+      );
+
+      const firstRun = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--checkpoint-every",
+          "1",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(firstRun.code, 0);
+
+      const checkpointPath = `${outputDir}/resume-output-path.checkpoint.json`;
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--output-dir",
+          otherOutputDir,
+          "--resume",
+          checkpointPath,
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      const reportPath = `${otherOutputDir}/resume-output-path.report.json`;
+      const report = JSON.parse(await Deno.readTextFile(reportPath));
+
+      assertEquals(output.code, 2);
+      assertEquals(report.ok, false);
+      assertStringIncludes(
+        report.error.message,
+        "Checkpoint outputJsonlPath",
+      );
+    } finally {
+      await server.close();
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(inputPath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+      await Deno.remove(otherOutputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts resume trims duplicate JSONL rows and honors remaining limit",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    let callCount = 0;
+    const server = startLocalServer(async () => {
+      callCount++;
+      return Response.json({
+        choices: [{ message: { content: `resumed-${callCount}` } }],
+      });
+    });
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const inputPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-resume-limit-",
+    });
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        [1, 2, 3].map((id) =>
+          JSON.stringify({
+            id,
+            conversations: [
+              { from: "human", value: `Hi ${id}` },
+              { from: "gpt", value: `Original ${id}` },
+            ],
+          })
+        ).join("\n"),
+      );
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: resume-limit-run
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+  limit: 2
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turns
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles:
+        - gpt
+`,
+      );
+
+      const canonicalPipelinePath = await Deno.realPath(pipelinePath);
+      const outputPath = `${outputDir}/resume-limit-run.jsonl`;
+      const checkpointPath = `${outputDir}/resume-limit-run.checkpoint.json`;
+      await Deno.writeTextFile(
+        outputPath,
+        [
+          JSON.stringify({ id: 1, already: true }),
+          JSON.stringify({ id: 2, duplicate: true }),
+        ].join("\n") + "\n",
+      );
+      await Deno.writeTextFile(
+        checkpointPath,
+        JSON.stringify({
+          pipelinePath: canonicalPipelinePath,
+          inputPath,
+          stageIdentifier: "rewrite",
+          nextRecordOffset: 1,
+          outputJsonlPath: outputPath,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--console",
+          "full",
+          "--resume",
+          checkpointPath,
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const report = JSON.parse(
+        await Deno.readTextFile(`${outputDir}/resume-limit-run.report.json`),
+      );
+      const lines = (await Deno.readTextFile(outputPath)).trim().split("\n");
+
+      assertEquals(output.code, 0);
+      assertEquals(report.processedCount, 1);
+      assertEquals(report.remainingCount, 0);
+      assertEquals(callCount, 1);
+      assertEquals(lines.length, 2);
+      assertEquals(JSON.parse(lines[0]), { id: 1, already: true });
+      assertEquals(JSON.parse(lines[1]).id, 2);
+    } finally {
+      await server.close();
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(inputPath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts rejects pipeline names that escape output artifacts",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-name-escape-",
+    });
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: ../victim
+model: yaml-model
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: seed
+    instructions: Generate JSON
+`,
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--console",
+          "full",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const report = JSON.parse(
+        await Deno.readTextFile(`${outputDir}/task.report.json`),
+      );
+
+      assertEquals(output.code, 2);
+      assertEquals(report.ok, false);
+      assertStringIncludes(
+        report.error.message,
+        "Pipeline name must not contain path separators",
+      );
+    } finally {
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts uses pipeline models list and per-stage model overrides",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const seenModels: string[] = [];
+    const server = startLocalServer(async (req) => {
+      const payload = await req.json();
+      seenModels.push(payload.model);
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({ ok: true }) } }],
+      });
+    });
+    const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-models-",
+    });
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: models-runtime-run
+provider: openai
+endpoint: ${server.baseUrl}
+models:
+  - model: list-default-model
+    provider: openai
+    endpoint: ${server.baseUrl}
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: seed
+    instructions: Generate seed
+  - name: refine
+    model: stage-override-model
+    instructions: Refine seed
+`,
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      assertEquals(output.code, 0);
+      assertEquals(seenModels, ["list-default-model", "stage-override-model"]);
+    } finally {
+      await server.close();
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts rejects chat template files outside workflow directory",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const workflowDir = await Deno.makeTempDir({
+      prefix: "datagen-workflow-template-",
+    });
+    const pipelinePath = `${workflowDir}/template-escape.pipeline.yaml`;
+    const outputDir = `${workflowDir}/output`;
+    const outsideTemplate = await Deno.makeTempFile({ suffix: ".njk" });
+    try {
+      await Deno.writeTextFile(outsideTemplate, "{{ messages[0].content }}");
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: template-escape
+model: yaml-model
+provider: openai
+endpoint: http://127.0.0.1:9/
+completionMode: text
+chatTemplate:
+  source: file
+  filePath: ${outsideTemplate.replace(/\\/g, "/")}
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: seed
+    instructions: Generate seed
+`,
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--console",
+          "full",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const report = JSON.parse(
+        await Deno.readTextFile(`${outputDir}/template-escape.report.json`),
+      );
+
+      assertEquals(output.code, 3);
+      assertStringIncludes(
+        report.result.failedStage.error.message,
+        "must stay within workflow directory",
+      );
+    } finally {
+      await Deno.remove(workflowDir, { recursive: true }).catch(() => {});
+      await Deno.remove(outsideTemplate).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts rejects lua files outside workflow directory",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const workflowDir = await Deno.makeTempDir({
+      prefix: "datagen-workflow-lua-",
+    });
+    const pipelinePath = `${workflowDir}/lua-escape.pipeline.yaml`;
+    const outputDir = `${workflowDir}/output`;
+    const outsideLua = await Deno.makeTempFile({ suffix: ".lua" });
+    try {
+      await Deno.writeTextFile(outsideLua, "return { ok = true }");
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: lua-escape
+model: yaml-model
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: script
+    mode: lua
+    instructions: Run script
+    lua:
+      source: file
+      filePath: ${outsideLua.replace(/\\/g, "/")}
+`,
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "main.ts",
+          "--console",
+          "full",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const report = JSON.parse(
+        await Deno.readTextFile(`${outputDir}/lua-escape.report.json`),
+      );
+
+      assertEquals(output.code, 3);
+      assertStringIncludes(
+        report.result.failedStage.error.message,
+        "must stay within workflow directory",
+      );
+    } finally {
+      await Deno.remove(workflowDir, { recursive: true }).catch(() => {});
+      await Deno.remove(outsideLua).catch(() => {});
     }
   },
 });

@@ -13,14 +13,16 @@ export interface CliReporterOptions {
   showThoughts: boolean;
 }
 
+type IntervalId = number | ReturnType<typeof globalThis.setInterval>;
+
 interface CliReporterIo {
   writeStdoutLine?: (line: string) => void;
   writeStdoutRaw?: (text: string) => void;
   writeStderrLine?: (line: string) => void;
   writeStderrRaw?: (text: string) => void;
   now?: () => number;
-  setInterval?: (callback: () => void, delayMs: number) => number;
-  clearInterval?: (id: number) => void;
+  setInterval?: (callback: () => void, delayMs: number) => IntervalId;
+  clearInterval?: (id: IntervalId) => void;
 }
 
 function formatDuration(durationMs: number): string {
@@ -120,14 +122,14 @@ export class CliReporter {
   private readonly scheduleInterval: (
     callback: () => void,
     delayMs: number,
-  ) => number;
-  private readonly cancelInterval: (id: number) => void;
+  ) => IntervalId;
+  private readonly cancelInterval: (id: IntervalId) => void;
   private startedAt = 0;
   private progressBar?: TxtProgressBar;
   private lastProgressRender = 0;
   private activeProgressLine = "";
   private progressStageKey = "";
-  private startupPulseTimer?: number;
+  private startupPulseTimer?: IntervalId;
   private startupPulseStep = 0;
 
   constructor(

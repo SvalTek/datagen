@@ -5,9 +5,11 @@ import {
 } from "../lib/ChatSession.ts";
 
 const LIVE_MODEL = "llama3.2:latest";
+const RUN_LIVE_TESTS = Deno.env.get("DATAGEN_RUN_LIVE_TESTS") === "1";
 
 Deno.test({
   name: "live: RequestChatCompletion returns text from Ollama",
+  ignore: !RUN_LIVE_TESTS,
   permissions: { net: true },
   async fn() {
     const text = await RequestChatCompletion(
@@ -24,6 +26,7 @@ Deno.test({
 
 Deno.test({
   name: "live: RequestChatStream emits tokens from Ollama",
+  ignore: !RUN_LIVE_TESTS,
   permissions: { net: true },
   async fn() {
     const chunks: string[] = [];

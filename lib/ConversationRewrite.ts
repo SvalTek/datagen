@@ -98,6 +98,9 @@ async function preprocessTurn(
     completionOptions?: CompletionSettings;
     workflowPath?: string;
     pipelineRuntime?: LuaRuntimeOptionsInput;
+    initialContext?: unknown;
+    outputsByStage?: Record<string, unknown>;
+    pipelineInputRecords?: unknown[];
   },
 ): Promise<
   | {
@@ -133,8 +136,8 @@ async function preprocessTurn(
     workflowPath: input.workflowPath ?? ".",
     pipelineRuntime: input.pipelineRuntime,
     context: {
-      initialContext: undefined,
-      outputsByStage: {},
+      initialContext: input.initialContext,
+      outputsByStage: input.outputsByStage ?? {},
       stageInput: input.turn,
       stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_preprocess",
       stageIndex: -1,
@@ -143,6 +146,12 @@ async function preprocessTurn(
       turnIndex: input.turnIndex,
       priorTurns: input.priorTurns,
       transform: input.transform,
+      pipelineInputRecords: input.pipelineInputRecords,
+      stage: {
+        identifier: input.stage.id ?? input.stage.name ??
+          "conversation_rewrite_turn_preprocess",
+        index: -1,
+      },
     },
     llmRequest: async (prompt, options) => {
       const session = input.sessionFactory();
@@ -209,6 +218,9 @@ async function postprocessTurn(
     completionOptions?: CompletionSettings;
     workflowPath?: string;
     pipelineRuntime?: LuaRuntimeOptionsInput;
+    initialContext?: unknown;
+    outputsByStage?: Record<string, unknown>;
+    pipelineInputRecords?: unknown[];
   },
 ): Promise<
   | {
@@ -244,8 +256,8 @@ async function postprocessTurn(
     workflowPath: input.workflowPath ?? ".",
     pipelineRuntime: input.pipelineRuntime,
     context: {
-      initialContext: undefined,
-      outputsByStage: {},
+      initialContext: input.initialContext,
+      outputsByStage: input.outputsByStage ?? {},
       stageInput: input.turn,
       stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_postprocess",
       stageIndex: -1,
@@ -254,6 +266,12 @@ async function postprocessTurn(
       turnIndex: input.turnIndex,
       priorTurns: input.priorTurns,
       transform: input.transform,
+      pipelineInputRecords: input.pipelineInputRecords,
+      stage: {
+        identifier: input.stage.id ?? input.stage.name ??
+          "conversation_rewrite_turn_postprocess",
+        index: -1,
+      },
     },
     llmRequest: async (prompt, options) => {
       const session = input.sessionFactory();
@@ -417,13 +435,21 @@ function addPriorConversationTurnsToSession(
   }
 }
 
-function buildConversationRewriteInstructionPrompt(
-  stage: StageInput,
-  currentTargetTurn: unknown | undefined,
-  transform: NonNullable<StageInput["transform"]>,
-  promptFeedbackAppendix?: string,
-): string {
+function buildExamplesText(examples: NonNullable<StageInput["examples"]>) {
+  return examples.map((example, index) => {
+    const input = formatExampleValue(example.input);
+    const output = formatExampleValue(example.output);
+    return [`Example ${index + 1}:`, `Input:\n${input}`, `Output:\n${output}`]
+      .join("\n");
+  }).join("\n\n");
+}
+
+function buildConversationRewriteSystemMessage(stage: StageInput): string {
   const sections: string[] = [];
+
+  if (stage.system?.trim()) {
+    sections.push(stage.system.trim());
+  }
 
   if (stage.rules?.include?.length) {
     sections.push(`Rules (include):\n${toBulletList(stage.rules.include)}`);
@@ -433,40 +459,42 @@ function buildConversationRewriteInstructionPrompt(
     sections.push(`Rules (exclude):\n${toBulletList(stage.rules.exclude)}`);
   }
 
-  if (stage.history?.trim()) {
-    sections.push(`History:\n${stage.history.trim()}`);
-  }
-
   if (stage.examples?.length) {
-    const examplesText = stage.examples.map((example, index) => {
-      const input = formatExampleValue(example.input);
-      const output = formatExampleValue(example.output);
-      return [`Example ${index + 1}:`, `Input:\n${input}`, `Output:\n${output}`]
-        .join("\n");
-    }).join("\n\n");
-
-    sections.push(`Examples:\n${examplesText}`);
-  }
-
-  sections.push(`Rewrite Task:\n${stage.instructions.trim()}`);
-
-  if (promptFeedbackAppendix?.trim()) {
-    sections.push(promptFeedbackAppendix.trim());
+    sections.push(`Examples:\n${buildExamplesText(stage.examples)}`);
   }
 
   sections.push(
     [
       "Rewrite Output Rules:",
-      "- The prior conversation has been provided as chat messages before this instruction.",
-      currentTargetTurn === undefined
-        ? "- Rewrite only the current target turn."
-        : "- Rewrite only the Current Target Turn shown below.",
+      "- The prior conversation is provided as chat messages before the final rewrite instruction.",
+      "- Rewrite only the target turn provided in the final rewrite instruction.",
       "- Return only the full rewritten target turn text.",
       "- Do not wrap the response in markdown or code fences.",
       "- Do not include any text before or after the rewritten turn.",
       "- Preserve the target turn content while applying the requested rewrite.",
     ].join("\n"),
   );
+
+  return sections.join("\n\n");
+}
+
+function buildConversationRewriteInstructionPrompt(
+  stage: StageInput,
+  currentTargetTurn: unknown | undefined,
+  transform: NonNullable<StageInput["transform"]>,
+  promptFeedbackAppendix?: string,
+): string {
+  const sections: string[] = [];
+
+  if (stage.history?.trim()) {
+    sections.push(`History:\n${stage.history.trim()}`);
+  }
+
+  if (promptFeedbackAppendix?.trim()) {
+    sections.push(promptFeedbackAppendix.trim());
+  }
+
+  sections.push(`Rewrite Task:\n${stage.instructions.trim()}`);
 
   if (currentTargetTurn !== undefined) {
     sections.push(
@@ -557,14 +585,7 @@ export function buildConversationRewritePrompt(
   }
 
   if (stage.examples?.length) {
-    const examplesText = stage.examples.map((example, index) => {
-      const input = formatExampleValue(example.input);
-      const output = formatExampleValue(example.output);
-      return [`Example ${index + 1}:`, `Input:\n${input}`, `Output:\n${output}`]
-        .join("\n");
-    }).join("\n\n");
-
-    sections.push(`Examples:\n${examplesText}`);
+    sections.push(`Examples:\n${buildExamplesText(stage.examples)}`);
   }
 
   sections.push(`Rewrite Task:\n${stage.instructions.trim()}`);
@@ -621,9 +642,7 @@ async function rewriteTurnOnce(
   }
 > {
   const session = input.sessionFactory();
-  if (input.stage.system?.trim()) {
-    session.setSystemMessage(input.stage.system.trim());
-  }
+  session.setSystemMessage(buildConversationRewriteSystemMessage(input.stage));
   addPriorConversationTurnsToSession(
     session,
     input.priorTurns,
@@ -717,6 +736,9 @@ export async function rewriteConversationRecord(
   completionOptions?: CompletionSettings,
   workflowPath?: string,
   pipelineRuntime?: LuaRuntimeOptionsInput,
+  initialContext?: unknown,
+  outputsByStage?: Record<string, unknown>,
+  pipelineInputRecords?: unknown[],
 ): Promise<ConversationRewriteResult> {
   const transformedRecord = structuredClone(record);
   const warnings: ConversationRewriteWarning[] = [];
@@ -807,6 +829,9 @@ export async function rewriteConversationRecord(
       completionOptions,
       workflowPath,
       pipelineRuntime,
+      initialContext,
+      outputsByStage,
+      pipelineInputRecords,
     });
     if (!preprocessedTurn.ok) {
       infos.push(...preprocessedTurn.infos);
@@ -880,6 +905,9 @@ export async function rewriteConversationRecord(
           completionOptions,
           workflowPath,
           pipelineRuntime,
+          initialContext,
+          outputsByStage,
+          pipelineInputRecords,
         });
         if (!postprocessedTurn.ok) {
           infos.push(...postprocessedTurn.infos.map((info) => ({

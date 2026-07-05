@@ -1,10 +1,17 @@
-import { assertEquals, assertExists, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertExists,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import {
   ChatSession,
   type ChatTransport,
   type ChatTransportPayload,
 } from "../lib/ChatSession.ts";
+import { renderStageField } from "../lib/ChatTemplate.ts";
 import {
+  buildStagePrompt,
   StageExecutionEngine,
   type StageExecutionResult,
 } from "../lib/StageExecutionEngine.ts";
@@ -1051,6 +1058,95 @@ Deno.test("StageExecutionEngine batch validator warning mode accumulates warning
   assertEquals(result.warnings.length, 1);
   assertEquals(result.warnings[0].kind, "validator_mismatch.contains");
   assertEquals(result.outputsByStage["follow-up"], { done: true });
+});
+
+Deno.test("StageExecutionEngine batch mode pipeline_input source includes pipeline records in prompt", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [JSON.stringify({ processed: true })],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages(
+    [{
+      name: "process",
+      mode: "batch",
+      input: { source: "pipeline_input" },
+      instructions: "Process input records",
+    }],
+    undefined,
+    [{ id: 1 }, { id: 2 }],
+  );
+
+  assertEquals(result.ok, true);
+  const prompt = getUserPrompt(seenPayloads[0]);
+  assertStringIncludes(prompt, "Pipeline Input Records");
+  assertStringIncludes(prompt, `"id": 1`);
+  assertStringIncludes(prompt, `"id": 2`);
+});
+
+Deno.test("StageExecutionEngine batch mode defaults to pipeline_input for first stage", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [JSON.stringify({ processed: true })],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages(
+    [{
+      name: "process",
+      instructions: "Process input records",
+    }],
+    undefined,
+    [{ id: 1 }, { id: 2 }],
+  );
+
+  assertEquals(result.ok, true);
+  const prompt = getUserPrompt(seenPayloads[0]);
+  assertStringIncludes(prompt, "Pipeline Input Records");
+  assertStringIncludes(prompt, `"id": 1`);
+});
+
+Deno.test("StageExecutionEngine batch mode previous_stage source does not include pipeline records", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [JSON.stringify({ first: true }), JSON.stringify({ second: true })],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const result = await engine.executeStages(
+    [
+      { name: "first", instructions: "First stage" },
+      {
+        name: "second",
+        mode: "batch",
+        input: { source: "previous_stage" },
+        instructions: "Second stage",
+      },
+    ],
+    undefined,
+    [{ id: 1 }],
+  );
+
+  assertEquals(result.ok, true);
+  const secondPrompt = getUserPrompt(seenPayloads[1]);
+  assertStringIncludes(secondPrompt, "Prior Stage Outputs For Chaining");
+  assertStringIncludes(secondPrompt, "first");
 });
 
 Deno.test("StageExecutionEngine record_transform validator failures keep original turn and capture subtraces", async () => {
@@ -2838,6 +2934,61 @@ Deno.test("StageExecutionEngine supports any in stage when", async () => {
   assertEquals(result.outputsByStage.conditional, { ok: true });
 });
 
+Deno.test("StageExecutionEngine fails when when.strict is true and path does not exist", async () => {
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: makeChatSessionFromResponses(
+      [JSON.stringify({ status: "done" })],
+      [],
+    ),
+  });
+
+  await assertRejects(
+    () =>
+      engine.executeStages([
+        { id: "seed", instructions: "Seed data" },
+        {
+          id: "conditional",
+          instructions: "Run when status matches",
+          dependsOn: ["seed"],
+          when: {
+            path: "outputsByStage.seed.misspelled",
+            equals: "done",
+            strict: true,
+          },
+        },
+      ]),
+    Error,
+    "does not exist",
+  );
+});
+
+Deno.test("StageExecutionEngine silently skips when when.strict is not set and path does not exist", async () => {
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: makeChatSessionFromResponses(
+      [JSON.stringify({ status: "done" })],
+      [],
+    ),
+  });
+
+  const result = await engine.executeStages([
+    { id: "seed", instructions: "Seed data" },
+    {
+      id: "conditional",
+      instructions: "Run when status matches",
+      dependsOn: ["seed"],
+      when: {
+        path: "outputsByStage.seed.misspelled",
+        equals: "done",
+      },
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(result.stageStatuses.conditional, "skipped");
+});
+
 Deno.test("StageExecutionEngine reports dependency cycle failures", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
@@ -3032,4 +3183,181 @@ Deno.test("StageExecutionEngine preserves iter output order under parallelism", 
     { id: 2, normalized: true },
     { id: 3, normalized: true },
   ]);
+});
+
+Deno.test("buildStagePrompt renders {{ initialContext.field }} in instructions", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-test",
+      instructions: "Process region: {{ initialContext.region }}",
+    },
+    {
+      initialContext: { region: "EU", dataset: "customers" },
+      priorStageOutputs: [],
+    },
+  );
+  assertStringIncludes(prompt, "Process region: EU");
+  assertStringIncludes(prompt, "Instructions:\nProcess region: EU");
+});
+
+Deno.test("buildStagePrompt renders {{ outputsByStage.field }} in instructions", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-test",
+      instructions:
+        "Refine based on count: {{ outputsByStage.seed.totalRecords }}",
+    },
+    {
+      initialContext: {},
+      priorStageOutputs: [
+        { stageIdentifier: "seed", output: { totalRecords: 42 } },
+      ],
+    },
+  );
+  assertStringIncludes(prompt, "Refine based on count: 42");
+});
+
+Deno.test("buildStagePrompt renders {{ currentIterItem.field }} in instructions", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-test",
+      instructions: "Normalize item: {{ currentIterItem.name }}",
+    },
+    {
+      initialContext: {},
+      priorStageOutputs: [],
+      currentIterItem: { name: "Alice", age: 30 },
+    },
+  );
+  assertStringIncludes(prompt, "Normalize item: Alice");
+});
+
+Deno.test("buildStagePrompt renders {{ pipelineInputRecords }} in instructions", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-test",
+      instructions: "Input count: {{ pipelineInputRecords | length }}",
+    },
+    {
+      initialContext: {},
+      priorStageOutputs: [],
+      pipelineInputRecords: [{ id: 1 }, { id: 2 }],
+    },
+  );
+  assertStringIncludes(prompt, "Input count: 2");
+});
+
+Deno.test("buildStagePrompt keeps plain instructions unchanged (backward compat)", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "plain",
+      instructions: "Generate seed data",
+    },
+    {
+      initialContext: {},
+      priorStageOutputs: [],
+    },
+  );
+  assertEquals(prompt.includes("Generate seed data"), true);
+  assertEquals(prompt.includes("{{"), false);
+});
+
+Deno.test("renderStageField renders system-like field as template", async () => {
+  const rendered = await renderStageField(
+    "You are a {{ initialContext.role }} specialist",
+    {
+      initialContext: { role: "compliance" },
+      priorStageOutputs: [],
+    },
+  );
+  assertEquals(rendered, "You are a compliance specialist");
+});
+
+Deno.test("buildStagePrompt renders rules include/exclude as templates", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-rules",
+      instructions: "Generate data",
+      rules: {
+        include: ["Focus on {{ initialContext.focus }}"],
+        exclude: ["Avoid {{ initialContext.avoid }}"],
+      },
+    },
+    {
+      initialContext: { focus: "accuracy", avoid: "hallucinations" },
+      priorStageOutputs: [],
+    },
+  );
+  assertStringIncludes(prompt, "Focus on accuracy");
+  assertStringIncludes(prompt, "Avoid hallucinations");
+});
+
+Deno.test("buildStagePrompt renders history field as template", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-history",
+      instructions: "Generate data",
+      history: "Previous stage: {{ outputsByStage.seed.status }}",
+    },
+    {
+      initialContext: {},
+      priorStageOutputs: [
+        { stageIdentifier: "seed", output: { status: "complete" } },
+      ],
+    },
+  );
+  assertStringIncludes(prompt, "Previous stage: complete");
+});
+
+Deno.test("buildStagePrompt missing template variable renders empty string gracefully", async () => {
+  const prompt = await buildStagePrompt(
+    {
+      name: "template-missing",
+      instructions: "Value: {{ initialContext.nonexistent }}",
+    },
+    {
+      initialContext: { region: "EU" },
+      priorStageOutputs: [],
+    },
+  );
+  assertStringIncludes(prompt, "Value:");
+});
+
+Deno.test("StageExecutionEngine executes stages with template instructions using outputsByStage", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const session = makeChatSessionFromResponses(
+    [
+      JSON.stringify({ items: ["a", "b"] }),
+      JSON.stringify({ result: "refined" }),
+    ],
+    seenPayloads,
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    chatSession: session,
+  });
+
+  const stages: StageInput[] = [
+    {
+      name: "seed",
+      instructions: "Generate items for {{ initialContext.type }}",
+    },
+    {
+      name: "refine",
+      instructions:
+        "Refine {{ outputsByStage.seed.items | length }} items with {{ initialContext.quality }}",
+    },
+  ];
+
+  const result = await engine.executeStages(stages, {
+    type: "test",
+    quality: "high",
+  });
+
+  assertEquals(result.ok, true);
+  const firstPrompt = getUserPrompt(seenPayloads[0]);
+  assertStringIncludes(firstPrompt, "Generate items for test");
+  const secondPrompt = getUserPrompt(seenPayloads[1]);
+  assertStringIncludes(secondPrompt, "Refine 2 items with high");
 });

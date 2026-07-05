@@ -29,7 +29,7 @@ stages:
   - name: world_consistency_pass
     mode: iter
     instructions: >
-      Using prior stage outputs and the current character item, ensure internal world coherence.
+      Ensure internal world coherence for character {{ currentIterItem.characterId }}.
 
       Return exactly one JSON object for the current character item.
 

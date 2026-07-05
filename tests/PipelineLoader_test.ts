@@ -927,3 +927,62 @@ Deno.test({
     }
   },
 });
+
+// ============================================================================
+// Feature: Provider Fallback Chain — schema acceptance
+// ============================================================================
+
+Deno.test("PipelineDocumentSchema accepts models array with model names", () => {
+  const out = PipelineDocumentSchema.parse({
+    name: "multi-model-pipeline",
+    models: [
+      { model: "gpt-4o-mini", provider: "openai", endpoint: "https://api.openai.com/v1/" },
+      { model: "gpt-4o", provider: "openai" },
+      { model: "qwen2.5:14b", provider: "ollama", endpoint: "http://localhost:11434/" },
+    ],
+    stages: [{ name: "seed", instructions: "Generate seed" }],
+  });
+  assertEquals(out.models!.length, 3);
+  assertEquals(out.models![0].model, "gpt-4o-mini");
+  assertEquals(out.models![0].provider, "openai");
+  assertEquals(out.models![2].provider, "ollama");
+});
+
+Deno.test("PipelineDocumentSchema accepts single model shorthand (backward compat)", () => {
+  const out = PipelineDocumentSchema.parse({
+    name: "simple-pipeline",
+    model: "qwen2.5:14b",
+    provider: "ollama",
+    stages: [{ name: "seed", instructions: "Generate" }],
+  });
+  assertEquals(out.model, "qwen2.5:14b");
+  assertEquals(out.provider, "ollama");
+});
+
+Deno.test("PipelineDocumentSchema accepts stage.model override", () => {
+  const out = PipelineDocumentSchema.parse({
+    name: "stage-model-override",
+    models: [
+      { model: "gpt-4o-mini", provider: "openai" },
+      { model: "gpt-4o", provider: "openai" },
+    ],
+    stages: [
+      { name: "fast-stage", instructions: "Quick pass" },
+      { name: "accurate-stage", instructions: "Deep refine", model: "gpt-4o" },
+    ],
+  });
+  assertEquals(out.stages[1].model, "gpt-4o");
+  assertEquals(out.models!.length, 2);
+});
+
+Deno.test("PipelineDocumentSchema rejects model without required model field", () => {
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        name: "bad-model",
+        models: [{ provider: "openai" }],
+        stages: [{ name: "seed", instructions: "Generate" }],
+      }),
+    Error,
+  );
+});

@@ -5,6 +5,13 @@ description: Multi-stage synthetic fintech account risk and behavior dataset.
 model: qwen2.5:14b
 provider: ollama
 endpoint: http://localhost:11434/
+models:
+  - model: qwen2.5:14b
+    provider: ollama
+    endpoint: http://localhost:11434/
+  - model: qwen2.5-coder:14b
+    provider: ollama
+    endpoint: http://localhost:11434/
 outputDir: ./output
 stages:
   - name: seed_accounts
@@ -66,7 +73,8 @@ stages:
                 min: 0
   - name: quality_cleanup
     instructions: >
-      Using prior stage outputs, normalize and validate each record.
+      Normalize and validate each record from the seed stage.
+      There are {{ outputsByStage.seed_accounts.records | length }} records to process.
       Return a JSON object with "records" containing exactly the same number of items.
       Enforce:
       - no duplicate accountId

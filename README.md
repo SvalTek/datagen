@@ -30,13 +30,18 @@ Datagen writes both:
 - Parallel per-item/per-record execution for `iter` and `record_transform`
 - Input dataset loading from `json` / `jsonl`
 - Input remapping (`prefixed_string_array`, `alpaca`)
-- Typed structured output with `constrain` and configurable `structuredOutputMode`
+- Typed structured output with `constrain` and configurable
+  `structuredOutputMode`
 - Top-level workflow `repeat` for multi-sample synthetic runs
 - Semantic/content validators with retry feedback
 - Streaming + resume/checkpoint support for long JSONL rewrite runs
   (streaming-compatible shape)
-- Run reports and terminal summaries with per-stage success/fail/warn percentages
+- Run reports and terminal summaries with per-stage success/fail/warn
+  percentages
 - Provider support: `openai`, `ollama`
+- Completion mode selection (`chat` / `text`) with chat template rendering for
+  text-completion models via built-in (ChatML, Llama 3, Mistral) or custom
+  Nunjucks/Jinja2 templates
 
 ## Requirements
 
@@ -56,7 +61,7 @@ deno task start -- ./examples/example.pipeline.yaml
 From repo root:
 
 ```bash
-deno install -g -n datagen -A main.ts  --config ./deno.jsonc
+deno install -g -n datagen -A main.ts --config ./deno.jsonc
 ```
 
 Then use it anywhere:
@@ -77,7 +82,8 @@ Then run:
 datagen your-workflow.pipeline.yaml
 ```
 
-NOTE: _append `-f` to the install command to force overwrite when upgrading from a previous version._
+NOTE: _append `-f` to the install command to force overwrite when upgrading from
+a previous version._
 
 ## Quick Start
 
@@ -110,6 +116,9 @@ deno task start -- ./examples/07_lua_bindings_triage.pipeline.yaml --console ful
   resolved relative to the parent workflow file location.
 - In Lua stages (`mode: lua`, `lua.source: file`), `lua.filePath` is resolved
   relative to the workflow file location.
+- Dot paths in workflow fields and Lua helpers are simple object-key paths such
+  as `a.b.c`; they do not support array indexes or escaping dots inside key
+  names.
 
 ## Tasks
 

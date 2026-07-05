@@ -36,6 +36,7 @@ stages:
     rules:
       include:
         - Keep IDs stable and deterministic.
+        - Deep review is {{ "enabled" if outputsByStage.seed.runDeepReview else "disabled" }}.
       exclude:
         - Markdown/code fences.
     examples:

@@ -18,11 +18,14 @@ import {
 import { rewriteConversationRecord } from "./ConversationRewrite.ts";
 import { validateStageValue } from "./StageValidator.ts";
 import type {
+  ChatTemplateSource,
+  CompletionMode,
   PipelineDocument,
   PipelineProvider,
   StageInput,
 } from "../structures/TaskSchema.ts";
 import type { CliReporter } from "./CliReporter.ts";
+import { isAbsolute, relative, resolve } from "@std/path";
 
 export interface WorkflowRunOverrides {
   model?: string;
@@ -37,6 +40,8 @@ export interface WorkflowRunOverrides {
   parallelism?: number;
   resumePath?: string;
   checkpointEvery?: number;
+  completionMode?: CompletionMode;
+  chatTemplate?: string | ChatTemplateSource;
 }
 
 export interface DelegationContext {
@@ -55,6 +60,7 @@ export interface ExecuteWorkflowFileInput {
   allowStreaming?: boolean;
   writeArtifacts?: boolean;
   delegation?: DelegationContext;
+  abortSignal?: AbortSignal;
 }
 
 export interface WorkflowRunSuccess {
@@ -135,14 +141,43 @@ function toJsonl(output: unknown): string {
   return JSON.stringify(output);
 }
 
+function normalizeComparablePath(path: string): string {
+  return resolve(path).replace(/\\/g, "/");
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const relativePath = relative(resolve(parent), resolve(child));
+  return relativePath === "" ||
+    (!relativePath.startsWith("..") && !isAbsolute(relativePath));
+}
+
 function resolveTaskName(
   pipelineName: string | undefined,
   pipelinePath: string,
 ): string {
-  if (pipelineName?.trim()) return pipelineName.trim();
+  if (pipelineName?.trim()) {
+    const trimmed = pipelineName.trim();
+    if (/[\\/]/.test(trimmed)) {
+      throw new Error(
+        "Pipeline name must not contain path separators because it is used for artifact filenames",
+      );
+    }
+    return trimmed;
+  }
   const pathParts = pipelinePath.split(/[/\\]/);
   const fileName = pathParts[pathParts.length - 1] || "task";
   return fileName.replace(/\.[^.]+$/, "") || "task";
+}
+
+function resolveArtifactPath(outputDir: string, fileName: string): string {
+  const resolvedOutputDir = resolve(outputDir);
+  const artifactPath = resolve(resolvedOutputDir, fileName);
+  if (!isPathInside(resolvedOutputDir, artifactPath)) {
+    throw new Error(
+      `Artifact path '${artifactPath}' escapes output directory '${resolvedOutputDir}'`,
+    );
+  }
+  return artifactPath;
 }
 
 function ensureParentDir(path: string): Promise<void> {
@@ -263,7 +298,58 @@ async function writeRunCheckpoint(
   checkpoint: RunCheckpoint,
 ): Promise<void> {
   await ensureParentDir(path);
-  await Deno.writeTextFile(path, JSON.stringify(checkpoint, null, 2));
+  const tempPath = `${path}.tmp-${crypto.randomUUID()}`;
+  await Deno.writeTextFile(tempPath, JSON.stringify(checkpoint, null, 2));
+  await Deno.rename(tempPath, path);
+}
+
+/**
+ * Truncate a JSONL output file to the expected number of records during resume.
+ *
+ * @remarks
+ * **Memory limitation**: This function reads the entire output file into memory
+ * (`Deno.readTextFile`) and splits by newline. For very large JSONL files
+ * (hundreds of megabytes), this can consume significant heap. If resume
+ * performance for large outputs becomes a bottleneck, this should be refactored
+ * to a streaming read approach (e.g. reading line by line with a buffered
+ * reader) paired with a streaming write.
+ */
+async function reconcileOutputJsonlToRecordCount(
+  path: string,
+  expectedRecords: number,
+): Promise<void> {
+  if (expectedRecords < 0) {
+    throw new Error("Expected record count must be non-negative");
+  }
+
+  let text: string;
+  try {
+    text = await Deno.readTextFile(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      if (expectedRecords === 0) return;
+      throw new Error(
+        `Cannot resume because output file '${path}' is missing but checkpoint expects ${expectedRecords} record(s)`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+
+  const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length < expectedRecords) {
+    throw new Error(
+      `Cannot resume because output file '${path}' has ${lines.length} record(s), but checkpoint expects ${expectedRecords}`,
+    );
+  }
+
+  if (lines.length === expectedRecords) return;
+  await Deno.writeTextFile(
+    path,
+    expectedRecords === 0
+      ? ""
+      : `${lines.slice(0, expectedRecords).join("\n")}\n`,
+  );
 }
 
 async function runStreamingRecordTransform(
@@ -286,6 +372,7 @@ async function runStreamingRecordTransform(
     inputPath?: string;
     writeArtifacts: boolean;
     totalRecords?: number;
+    abortSignal?: AbortSignal;
   },
 ): Promise<StageExecutionResult & { processedCount: number }> {
   const warnings: StageExecutionResult["warnings"] = [];
@@ -312,7 +399,64 @@ async function runStreamingRecordTransform(
     total: input.totalRecords,
     warningsSoFar: warnings.length,
   });
+  const buildInterruptedResult = async (): Promise<
+    StageExecutionResult & { processedCount: number }
+  > => {
+    const executionError = {
+      kind: "interrupted" as const,
+      stageIdentifier: input.stageIdentifier,
+      stageIndex: input.stageIndex,
+      message: "Workflow interrupted by user",
+      retryable: false,
+    };
+    traces.push({
+      stageIdentifier: input.stageIdentifier,
+      stageIndex: input.stageIndex,
+      stageStatus: "executed",
+      promptSnapshot: "",
+      inputContextSnapshot: {
+        priorStageOutputs: [],
+      },
+      error: executionError,
+      success: false,
+    });
+    outputsByStage[input.stageIdentifier] = {
+      streamedOutputPath: input.outputJsonlPath,
+      processedCount,
+      interrupted: true,
+    };
+    if (input.writeArtifacts && input.checkpointPath) {
+      await writeRunCheckpoint(input.checkpointPath, {
+        pipelinePath: input.resolvedPipelinePath,
+        inputPath: input.inputPath,
+        stageIdentifier: input.stageIdentifier,
+        nextRecordOffset: input.checkpointBaseOffset + processedCount,
+        outputJsonlPath: input.outputJsonlPath,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return {
+      ok: false,
+      traces,
+      outputsByStage,
+      warnings,
+      infos,
+      stageStatuses,
+      dependencyGraph,
+      failedStage: {
+        stageIdentifier: input.stageIdentifier,
+        stageIndex: input.stageIndex,
+        error: executionError,
+      },
+      processedCount,
+    };
+  };
+
   for await (const record of input.inputRecords) {
+    if (input.abortSignal?.aborted) {
+      return await buildInterruptedResult();
+    }
+
     const recordIndex = processedCount;
     const inputContextSnapshot = {
       currentIterItem: record,
@@ -328,6 +472,8 @@ async function runStreamingRecordTransform(
       input.completionOptions,
       input.pipelinePath,
       input.pipeline.luaRuntime,
+      undefined, // initialContext — not available at this call site
+      undefined, // outputsByStage — not available at this call site
     );
 
     const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
@@ -508,6 +654,10 @@ async function runStreamingRecordTransform(
         outputJsonlPath: input.outputJsonlPath,
         updatedAt: new Date().toISOString(),
       });
+    }
+
+    if (input.abortSignal?.aborted) {
+      return await buildInterruptedResult();
     }
   }
 
@@ -732,21 +882,28 @@ export async function executeWorkflowFile(
       },
     )
     : undefined;
-  if (
-    resolvedCheckpointWorkflowPath &&
-    resolvedCheckpointWorkflowPath !== resolvedWorkflowPath
-  ) {
-    throw new Error(
-      `Checkpoint pipelinePath '${checkpoint.pipelinePath}' does not match requested pipeline '${input.pipelinePath}'`,
-    );
+  if (checkpoint) {
+    if (
+      resolvedCheckpointWorkflowPath &&
+      resolvedCheckpointWorkflowPath !== resolvedWorkflowPath
+    ) {
+      throw new Error(
+        `Checkpoint pipelinePath '${checkpoint.pipelinePath}' does not match requested pipeline '${input.pipelinePath}'`,
+      );
+    }
   }
 
   const baseInputOffset = pipeline.input?.offset ?? 0;
   const resumeOffset = checkpoint?.nextRecordOffset ?? baseInputOffset;
+  const effectiveOffset = Math.max(baseInputOffset, resumeOffset);
+  const effectiveLimit = pipeline.input?.limit === undefined
+    ? undefined
+    : Math.max(0, baseInputOffset + pipeline.input.limit - effectiveOffset);
   const effectiveInput = pipeline.input
     ? {
       ...pipeline.input,
-      offset: Math.max(baseInputOffset, resumeOffset),
+      offset: effectiveOffset,
+      limit: effectiveLimit,
     }
     : undefined;
 
@@ -771,6 +928,7 @@ export async function executeWorkflowFile(
     : undefined;
 
   const model = input.overrides.model ?? pipeline.model ??
+    pipeline.models?.[0]?.model ??
     Deno.env.get("DATAGEN_MODEL") ??
     Deno.env.get("OLLAMA_MODEL");
   if (!model) {
@@ -793,16 +951,51 @@ export async function executeWorkflowFile(
     pipeline.xTitle,
     ["DATAGEN_X_TITLE"],
   );
-  const taskName = resolveTaskName(pipeline.name, input.pipelinePath);
   const outputDir = input.overrides.outputDir ?? pipeline.outputDir ??
     "./output";
+  const taskName = resolveTaskName(pipeline.name, input.pipelinePath);
   if (writeArtifacts) {
     await Deno.mkdir(outputDir, { recursive: true });
   }
   const normalizedOutputDir = outputDir.replace(/[\\/]+$/, "");
-  const outputJsonlPath = `${normalizedOutputDir}/${taskName}.jsonl`;
+  const outputJsonlPath = resolveArtifactPath(
+    normalizedOutputDir,
+    `${taskName}.jsonl`,
+  );
   const reportPath = input.overrides.outputPath ??
-    `${normalizedOutputDir}/${taskName}.report.json`;
+    resolveArtifactPath(normalizedOutputDir, `${taskName}.report.json`);
+  if (
+    checkpoint?.outputJsonlPath &&
+    normalizeComparablePath(checkpoint.outputJsonlPath) !==
+      normalizeComparablePath(outputJsonlPath)
+  ) {
+    throw new Error(
+      `Checkpoint outputJsonlPath '${checkpoint.outputJsonlPath}' does not match current output path '${outputJsonlPath}'`,
+    );
+  }
+  const currentStageIdentifier = stageIdentifier(pipeline.stages[0], 0);
+  if (checkpoint?.stageIdentifier !== undefined) {
+    if (checkpoint.stageIdentifier !== currentStageIdentifier) {
+      throw new Error(
+        `Checkpoint stageIdentifier '${checkpoint.stageIdentifier}' does not match current streaming stage '${currentStageIdentifier}'`,
+      );
+    }
+    if (
+      checkpoint.inputPath && effectiveInput?.path &&
+      normalizeComparablePath(checkpoint.inputPath) !==
+        normalizeComparablePath(effectiveInput.path)
+    ) {
+      throw new Error(
+        `Checkpoint inputPath '${checkpoint.inputPath}' does not match current input path '${effectiveInput.path}'`,
+      );
+    }
+    if (writeArtifacts && shouldUseStreamingPath) {
+      await reconcileOutputJsonlToRecordCount(
+        outputJsonlPath,
+        Math.max(0, checkpoint.nextRecordOffset - baseInputOffset),
+      );
+    }
+  }
 
   const debugHooks: ChatSessionDebugHooks = input.showThoughts
     ? {
@@ -816,9 +1009,9 @@ export async function executeWorkflowFile(
     ancestryWorkflowPaths: [resolvedWorkflowPath],
   };
 
-  const buildChatSession = () =>
+  const buildChatSession = (stageModel?: string) =>
     new ChatSession(
-      model,
+      stageModel?.trim() || model,
       {
         max_tokens: pipeline.maxTokens,
         temperature: pipeline.temperature,
@@ -831,6 +1024,11 @@ export async function executeWorkflowFile(
         httpReferer,
         xTitle,
         structuredOutputMode: pipeline.structuredOutputMode,
+        completionMode: input.overrides.completionMode ??
+          pipeline.completionMode,
+        chatTemplate: input.overrides.chatTemplate ?? pipeline.chatTemplate,
+        workflowDir: resolvedWorkflowPath.replace(/[\\/][^\\/]+$/, ""),
+        models: stageModel?.trim() ? undefined : pipeline.models,
       } satisfies ChatSessionBackendOptions,
       debugHooks,
     );
@@ -841,6 +1039,7 @@ export async function executeWorkflowFile(
       workflowPath: resolvedWorkflowPath,
       luaRuntimeDefaults: pipeline.luaRuntime,
       chatSession,
+      createStageChatSession: (stage) => buildChatSession(stage.model),
       globalParallelism: input.overrides.parallelism,
       completionOptions: {
         max_tokens: input.overrides.completionOptions?.max_tokens ??
@@ -955,14 +1154,120 @@ export async function executeWorkflowFile(
 
   const checkpointPath = input.overrides.resumePath ??
     `${normalizedOutputDir}/${taskName}.checkpoint.json`;
+  const buildInterruptedResult = (
+    stage: StageInput,
+    stageIndex: number,
+    traces: StageExecutionResult["traces"] = [],
+    outputsByStage: StageExecutionResult["outputsByStage"] = {},
+    warnings: StageExecutionResult["warnings"] = [],
+    infos: NonNullable<StageExecutionResult["infos"]> = [],
+    stageStatuses?: StageExecutionResult["stageStatuses"],
+    dependencyGraph?: StageExecutionResult["dependencyGraph"],
+  ): StageExecutionResult => {
+    const interruptedStageIdentifier = stageIdentifier(stage, stageIndex);
+    const executionError = {
+      kind: "interrupted" as const,
+      stageIdentifier: interruptedStageIdentifier,
+      stageIndex,
+      message: "Workflow interrupted by user",
+      retryable: false,
+    };
+    return {
+      ok: false,
+      traces: [
+        ...traces,
+        {
+          stageIdentifier: interruptedStageIdentifier,
+          stageIndex,
+          stageStatus: "executed",
+          promptSnapshot: "",
+          inputContextSnapshot: {
+            priorStageOutputs: [],
+          },
+          error: executionError,
+          success: false,
+        },
+      ],
+      outputsByStage,
+      warnings,
+      infos,
+      stageStatuses: stageStatuses ?? {
+        [interruptedStageIdentifier]: "executed",
+      },
+      dependencyGraph: dependencyGraph ?? {
+        [interruptedStageIdentifier]: [],
+      },
+      failedStage: {
+        stageIdentifier: interruptedStageIdentifier,
+        stageIndex,
+        error: executionError,
+      },
+    };
+  };
+
+  if (input.abortSignal?.aborted) {
+    const firstStage = pipeline.stages[0];
+    const result = buildInterruptedResult(firstStage, 0);
+    result.stageMeta = buildStageMeta(result);
+    const endedAt = new Date();
+    const report = buildRunReport({
+      pipelinePath: input.pipelinePath,
+      pipelineName: pipeline.name,
+      model,
+      provider,
+      endpoint,
+      inputPath: effectiveInput?.path,
+      inputFormat: loadedInput?.format,
+      inputRecordCount: shouldUseStreamingPath
+        ? streamingInputRecordCount
+        : loadedInput?.records.length,
+      outputJsonlPath,
+      repeatCount,
+      resumeFrom: shouldUseStreamingPath ? effectiveInput?.offset : undefined,
+      completedRepeats: shouldUseStreamingPath ? undefined : 0,
+      processedCount: shouldUseStreamingPath ? 0 : undefined,
+      remainingCount:
+        shouldUseStreamingPath && effectiveInput?.limit !== undefined
+          ? effectiveInput.limit
+          : undefined,
+      startedAt,
+      endedAt,
+      result,
+    });
+    const reportJson = stringifyJson(report);
+    if (writeArtifacts) {
+      await ensureParentDir(reportPath);
+      await Deno.writeTextFile(reportPath, reportJson);
+    }
+    return {
+      ok: true,
+      report,
+      reportJson,
+      reportPath,
+      outputJsonlPath,
+      result,
+      warnings: result.warnings,
+      durationMs: endedAt.getTime() - startedAt.getTime(),
+      pipelineName: pipeline.name,
+      resolvedWorkflowPath,
+      model,
+      provider,
+      endpoint,
+      finalStageKey: stageIdentifier(
+        pipeline.stages[pipeline.stages.length - 1],
+        pipeline.stages.length - 1,
+      ),
+    };
+  }
+
   const result = shouldUseStreamingPath
     ? await runStreamingRecordTransform({
       pipeline,
       stage: pipeline.stages[0],
-      stageIdentifier: stageIdentifier(pipeline.stages[0], 0),
+      stageIdentifier: currentStageIdentifier,
       stageIndex: 0,
       inputRecords: streamInputDataset(effectiveInput!),
-      chatSession: buildChatSession(),
+      chatSession: buildChatSession(pipeline.stages[0].model),
       completionOptions: {
         max_tokens: input.overrides.completionOptions?.max_tokens ??
           pipeline.maxTokens,
@@ -991,8 +1296,12 @@ export async function executeWorkflowFile(
       inputPath: effectiveInput?.path,
       writeArtifacts,
       totalRecords: streamingInputRecordCount,
+      abortSignal: input.abortSignal,
     })
     : await (async () => {
+      if (input.abortSignal?.aborted) {
+        return buildInterruptedResult(pipeline.stages[0], 0);
+      }
       if (repeatCount <= 1) {
         return await buildEngine(buildChatSession()).executeStages(
           pipeline.stages,
@@ -1008,6 +1317,19 @@ export async function executeWorkflowFile(
       let lastIterationResult: StageExecutionResult | undefined;
 
       for (let repeatIndex = 0; repeatIndex < repeatCount; repeatIndex++) {
+        if (input.abortSignal?.aborted) {
+          return buildInterruptedResult(
+            pipeline.stages[0],
+            0,
+            aggregatedTraces,
+            aggregatedOutputsByStage,
+            aggregatedWarnings,
+            aggregatedInfos,
+            lastIterationResult?.stageStatuses,
+            lastIterationResult?.dependencyGraph,
+          );
+        }
+
         const iterationEngine = buildEngine(buildChatSession());
         const iterationResult = await iterationEngine.executeStages(
           pipeline.stages,

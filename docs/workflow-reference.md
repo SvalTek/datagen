@@ -16,9 +16,19 @@ description: Optional description
 
 model: qwen2.5:14b
 endpoint: http://localhost:11434/
-provider: openai
+provider: ollama
+models:
+  - model: qwen2.5:14b
+    provider: ollama
+    endpoint: http://localhost:11434/
+  - model: gpt-4o-mini
+    provider: openai
+    endpoint: https://api.openai.com/v1/
+    apiKeyEnv: OPENAI_API_KEY
 structuredOutputMode: off
 reasoningMode: off
+completionMode: chat
+chatTemplate: default
 apiKeyEnv: OPENROUTER_API_KEY
 httpReferer: https://example.com/datagen
 xTitle: Datagen
@@ -46,14 +56,19 @@ stages:
       path: outputsByStage.seed_stage.enabled
       equals: true
     parallelism: 4
-    instructions: Rewrite the current target.
-    system: Optional system prompt
+    instructions: >
+      Rewrite the current target.
+      Loaded {{ pipelineInputRecords | length }} input records.
+    system: >
+      You are a {{ initialContext.role | default("general") }} specialist.
     rules:
       include:
         - Output valid JSON
+        - Focus on {{ initialContext.domain }}
       exclude:
         - Commentary
-    history: Optional extra context
+    history: >
+      Prior stage produced {{ outputsByStage.seed_stage.records | length }} items.
     examples:
       - input: hello
         output: world
@@ -153,6 +168,41 @@ Resolution order:
 3. `DATAGEN_PROVIDER`
 4. default `openai`
 
+### `models`
+
+Optional array of model configurations for provider fallback.
+
+```yaml
+models:
+  - model: qwen2.5:14b
+    provider: ollama
+    endpoint: http://localhost:11434/
+  - model: gpt-4o-mini
+    provider: openai
+    endpoint: https://api.openai.com/v1/
+    apiKeyEnv: OPENAI_API_KEY
+```
+
+Supported per-entry fields:
+
+- `model` required — model identifier string
+- `provider` optional — defaults to pipeline-level `provider`
+- `endpoint` optional — defaults to pipeline-level `endpoint`
+- `apiKeyEnv` optional — environment variable name for API key
+- `httpReferer` optional — HTTP Referer header for provider attribution
+- `xTitle` optional — HTTP X-Title header for provider attribution
+
+Behavior:
+
+- The top-level `model` / `provider` / `endpoint` fields act as the **default
+  config** (index 0).
+- If `models` is present, each entry is tried in order on transport failure
+  (HTTP 5xx, 429, network error).
+- Every model config in the list must have a `model` string. Other fields
+  fall back to pipeline-level defaults.
+- Individual stages can override the selected model with a `model` string
+  field (see [Stage `model`](#model-1)).
+
 ### `structuredOutputMode`
 
 Optional structured-output strategy for constrained stages.
@@ -180,6 +230,8 @@ This field is only relevant when a stage has `constrain`.
   - request backend JSON-object mode
   - strip exactly one top-level array wrapper from the raw JSON output
   - then validate the resulting JSON text against the constrain schema
+  - intended for models/providers that return `[ { ... } ]` when the workflow
+    expects a single constrained object
 - `off`
   - do not request backend structured/JSON mode
   - generate text, then parse locally and validate against the constrain schema
@@ -198,9 +250,90 @@ Default when omitted:
 
 - `off`
 
-With AI SDK providers, reasoning behavior is provider-native. Datagen preserves
-the field for compatibility, but does not enforce legacy transport-level payload
-shaping on provider-backed requests.
+Datagen keeps this field as a provider-compatibility switch. `off` sends several
+best-effort suppression hints used by local/OpenAI-compatible backends; `think`
+uses a `think` payload flag; `openai` sends a reasoning object in `extra_body`.
+Strict hosted providers may ignore or reject nonstandard fields, so prefer the
+mode that matches the target backend.
+
+### `completionMode`
+
+Optional completion protocol selector.
+
+Supported values:
+
+- `chat` (default)
+- `text`
+
+Default when omitted:
+
+- `chat`
+
+Controls how the prompt is sent to the model:
+
+- `chat`: messages are sent as a structured message array via
+  `/v1/chat/completions` (standard chat format).
+- `text`: messages are rendered through a chat template and sent as a single
+  prompt string via `/v1/completions`. Useful for completion-only models that
+  expect raw text with structured delimiters.
+
+Constraints in `text` mode:
+- requires an OpenAI-compatible provider (`provider: openai`)
+- requires a chat template (via `chatTemplate` field or `--chat-template` flag)
+- not supported with the Ollama provider
+- structured output mode `object` is not supported (use `json` or `off`)
+- legacy transport-backed sessions are not supported (use AI SDK provider)
+
+Can be overridden by CLI `--completion-mode`.
+
+### `chatTemplate`
+
+Optional chat template for rendering messages into a single prompt string.
+
+Accepts:
+- a built-in template name string: `chatml`, `llama3`, `mistral`, `default`
+- a raw Nunjucks/Jinja2 template string
+- an object config with `{ source, code/filePath/name }`
+
+Object config shapes:
+
+```yaml
+# Inline template
+chatTemplate:
+  source: inline
+  code: |
+    {% for message in messages %}
+    {{ message.role }}: {{ message.content }}
+    {% endfor %}
+
+# File-based template
+chatTemplate:
+  source: file
+  filePath: ./templates/chatml.njk
+
+# Named built-in
+chatTemplate:
+  source: named
+  name: chatml
+```
+
+The template receives:
+- `messages`: array of `{ role, content }` objects (system, user, assistant)
+- `add_generation_prompt`: boolean, true by default
+- `bos_token`: boolean, false by default
+
+Built-in templates:
+
+- `chatml` — `<|im_start|>role\ncontent<|im_end|>` (Qwen, Phi-3)
+- `llama3` — `<|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` (Llama 3/3.1/3.2)
+- `mistral` — alternates `[INST]` / `[/INST]` (Mistral, Mixtral)
+- `default` — `Role: content` simple fallback format
+
+When omitted, the default template (`Role: content`) is used for text-completion
+mode, and no template is used for chat mode (messages are sent as structured
+arrays).
+
+Can be overridden by CLI `--chat-template`.
 
 ### `apiKeyEnv`
 
@@ -390,6 +523,9 @@ Current scope:
   - CLI `--resume`
   - CLI `--checkpoint-every`
 - Outside that shape, Datagen falls back to eager loading/execution.
+- Checkpoint resume appends only when the checkpoint output path matches the
+  current resolved output JSONL path. If output settings changed between runs,
+  Datagen fails before processing records.
 
 ### `input.offset`
 
@@ -574,12 +710,38 @@ Required string.
 
 This is the main task instruction for the stage.
 
+Supports Nunjucks template syntax. The following context variables are
+available:
+
+- `initialContext` — pipeline-level initial context (from child workflow or
+  CLI)
+- `outputsByStage` — map of stage identifier to its output object
+- `currentIterItem` — current item when stage is in `iter` or
+  `record_transform` mode
+- `pipelineInputRecords` — full pipeline input array (after
+  offset/limit/remap)
+
+Example:
+
+```yaml
+instructions: >
+  Process record {{ currentIterItem.id }} from seed stage.
+  There are {{ outputsByStage.seed.records | length }} records total.
+  Pipeline loaded {{ pipelineInputRecords | length }} input items.
+```
+
+Missing variables render as an empty string (`throwOnUndefined: false`).
+Plain strings without template syntax pass through unchanged.
+
 ### `system`
 
 Optional system prompt string.
 
 Datagen sends this through the model provider's system-message role where
 supported. It is not appended to the normal user prompt text.
+
+Supports Nunjucks template syntax with the same context variables as
+[`instructions`](#instructions).
 
 ### `rules`
 
@@ -589,11 +751,15 @@ Optional prompt-only guidance block.
 rules:
   include:
     - Return valid JSON
+    - Focus on {{ initialContext.domain }}
   exclude:
     - Commentary
 ```
 
 This is not a runtime validator. It only affects prompting.
+
+Each entry in `include` and `exclude` supports Nunjucks template syntax
+with the same context variables as [`instructions`](#instructions).
 
 ### `history`
 
@@ -601,6 +767,9 @@ Optional extra context string appended to the prompt.
 
 This is prompt text only. It is not chat-session memory, and it does not create
 assistant/user history messages.
+
+Supports Nunjucks template syntax with the same context variables as
+[`instructions`](#instructions).
 
 ### `examples`
 
@@ -613,6 +782,23 @@ examples:
 ```
 
 Useful for few-shot shaping.
+
+### `model`
+
+Optional model override for this stage.
+
+When set, this stage uses the specified model (resolved against the pipeline
+`models` array or top-level `model`/`endpoint`/`provider` defaults) instead of
+the pipeline-level default.
+
+Example:
+
+```yaml
+stages:
+  - name: heavy_reasoning
+    model: gpt-4o
+    instructions: Perform complex analysis.
+```
 
 ### `reasoning`
 
@@ -1074,6 +1260,12 @@ Optional dot-path to the value being validated.
 
 If omitted, the rule targets the whole current validation value.
 
+Dot paths are intentionally simple object-key paths:
+
+- `a.b.c` traverses object properties only
+- arrays cannot be addressed by numeric index
+- keys containing literal dots cannot be escaped/addressed
+
 ### `hint`
 
 Optional user-provided correction hint.
@@ -1219,5 +1411,8 @@ Workflow settings can be overridden by CLI flags such as:
 - `--max-tokens`
 - `--temperature`
 - `--parallelism`
+
+- `--completion-mode`
+- `--chat-template`
 
 See [CLI Reference](./cli-reference.md) for the full flag list.

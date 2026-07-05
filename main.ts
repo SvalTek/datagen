@@ -10,12 +10,17 @@ import {
   InputDatasetValidationError,
 } from "./lib/InputDatasetLoader.ts";
 import { CliReporter, type ConsoleMode } from "./lib/CliReporter.ts";
-import type { PipelineProvider } from "./structures/TaskSchema.ts";
+import type {
+  ChatTemplateSource,
+  CompletionMode,
+  PipelineProvider,
+} from "./structures/TaskSchema.ts";
 import { executeWorkflowFile } from "./lib/WorkflowRuntime.ts";
 
 const EXIT_OK = 0;
 const EXIT_USAGE_OR_CONFIG_ERROR = 2;
 const EXIT_STAGE_EXECUTION_FAILED = 3;
+const EXIT_INTERRUPTED = 130;
 
 interface CliOptions {
   pipelinePath: string;
@@ -36,6 +41,8 @@ interface CliOptions {
   parallelism?: number;
   resumePath?: string;
   checkpointEvery?: number;
+  completionMode?: CompletionMode;
+  chatTemplate?: string | ChatTemplateSource;
 }
 
 type CliParseResult =
@@ -70,6 +77,8 @@ function usage(): string {
     "  --console <mode>        Console output mode: summary, warnings, quiet, full",
     "  --progress              Force live progress display on",
     "  --no-progress           Disable live progress display",
+    "  --completion-mode <mode> Completion mode: chat or text (default: chat)",
+    "  --chat-template <val>    Chat template: built-in name (chatml, llama3, mistral), inline code, or file:path",
     "  --show-thoughts         Show model reasoning/thoughts in terminal output",
     "  --help                  Show this help",
   ].join("\n");
@@ -406,6 +415,44 @@ function parseCliArgs(args: string[]): CliParseResult {
         };
         break;
       }
+      case "--completion-mode": {
+        const value = takeValue();
+        if (!value) {
+          return {
+            ok: false,
+            message: "Missing value for --completion-mode",
+            showUsage: true,
+          };
+        }
+        if (value !== "chat" && value !== "text") {
+          return {
+            ok: false,
+            message:
+              "Invalid value for --completion-mode. Expected one of: chat, text",
+            showUsage: true,
+          };
+        }
+        options.completionMode = value;
+        break;
+      }
+      case "--chat-template": {
+        const value = takeValue();
+        if (!value) {
+          return {
+            ok: false,
+            message: "Missing value for --chat-template",
+            showUsage: true,
+          };
+        }
+        if (value.startsWith("file:")) {
+          options.chatTemplate = { source: "file", filePath: value.slice(5) };
+        } else if (value.startsWith("named:")) {
+          options.chatTemplate = { source: "named", name: value.slice(6) };
+        } else {
+          options.chatTemplate = value;
+        }
+        break;
+      }
       case "--parallelism": {
         const value = takeValue();
         if (!value) {
@@ -561,7 +608,13 @@ function resolveTaskName(
   pipelineName: string | undefined,
   pipelinePath: string,
 ): string {
-  if (pipelineName?.trim()) return pipelineName.trim();
+  if (pipelineName?.trim()) {
+    const trimmed = pipelineName.trim();
+    if (/[\\/]/.test(trimmed)) {
+      return "task";
+    }
+    return trimmed;
+  }
   const pathParts = pipelinePath.split(/[/\\]/);
   const fileName = pathParts[pathParts.length - 1] || "task";
   return fileName.replace(/\.[^.]+$/, "") || "task";
@@ -603,6 +656,25 @@ export async function runMain(args: string[]): Promise<number> {
   }
 
   const startedAt = new Date();
+  const abortController = new AbortController();
+  let interruptCount = 0;
+  const onInterrupt = () => {
+    interruptCount++;
+    if (interruptCount === 1) {
+      console.error(
+        "Interrupt received; finishing current operation and writing report...",
+      );
+      abortController.abort();
+      return;
+    }
+    console.error("Second interrupt received; exiting immediately.");
+    Deno.exit(EXIT_INTERRUPTED);
+  };
+  try {
+    Deno.addSignalListener("SIGINT", onInterrupt);
+  } catch {
+    // Some embedded/test runtimes may not support signal listeners.
+  }
 
   let reportPath = options.outputPath;
   let loadedPipelineName: string | undefined;
@@ -628,12 +700,15 @@ export async function runMain(args: string[]): Promise<number> {
         parallelism: options.parallelism,
         resumePath: options.resumePath,
         checkpointEvery: options.checkpointEvery,
+        completionMode: options.completionMode,
+        chatTemplate: options.chatTemplate,
       },
       initialContext,
       showThoughts: options.showThoughts,
       reporter,
       allowStreaming: true,
       writeArtifacts: true,
+      abortSignal: abortController.signal,
     });
     reportPath = run.reportPath;
     if (options.consoleMode !== "warnings") {
@@ -649,7 +724,11 @@ export async function runMain(args: string[]): Promise<number> {
     if (options.consoleMode === "full") {
       reporter.printFullReport(run.reportJson);
     }
-    return run.result.ok ? EXIT_OK : EXIT_STAGE_EXECUTION_FAILED;
+    return run.result.failedStage?.error.kind === "interrupted"
+      ? EXIT_INTERRUPTED
+      : run.result.ok
+      ? EXIT_OK
+      : EXIT_STAGE_EXECUTION_FAILED;
   } catch (error) {
     const endedAt = new Date();
     const classifiedRuntimeError = classifyTopLevelError(error);
@@ -711,6 +790,12 @@ export async function runMain(args: string[]): Promise<number> {
       reporter.printFullReport(failureReport, true);
     }
     return EXIT_USAGE_OR_CONFIG_ERROR;
+  } finally {
+    try {
+      Deno.removeSignalListener("SIGINT", onInterrupt);
+    } catch {
+      // Ignore runtimes that did not register the listener.
+    }
   }
 }
 

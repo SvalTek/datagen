@@ -3,9 +3,15 @@ import type {
   LuaRuntimeOptionsInput,
   StageInput,
 } from "../structures/TaskSchema.ts";
-import { getValueAtPath, setValueAtPathClone } from "./ObjectPath.ts";
+import {
+  deleteValueAtPath,
+  getValueAtPath,
+  setValueAtPathClone,
+  setValueAtPathCreate,
+} from "./ObjectPath.ts";
 import type { CompletionSettings } from "./ChatSession.ts";
 import { parseModelJson } from "./ModelJson.ts";
+import { isAbsolute, relative } from "@std/path";
 
 export interface LuaStageWarning {
   kind: string;
@@ -38,6 +44,12 @@ export interface LuaStageExecutionContext {
   stageInput?: unknown;
   stageIdentifier: string;
   stageIndex: number;
+  /** Current iteration item when stage runs in iter/record_transform context. */
+  currentIterItem?: unknown;
+  /** Full pipeline input records array (after offset/limit/remap). */
+  pipelineInputRecords?: unknown[];
+  /** Stage metadata object (nested alternative to flat stageIdentifier/stageIndex). */
+  stage?: { identifier: string; index: number };
   [key: string]: unknown;
 }
 
@@ -96,10 +108,6 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isAbsolutePath(path: string): boolean {
-  return /^(?:[a-zA-Z]:)?[\\/]/.test(path);
-}
-
 function resolveRelativePath(
   baseFilePath: string,
   relativePath: string,
@@ -108,8 +116,23 @@ function resolveRelativePath(
   return `${baseDir}/${relativePath}`;
 }
 
-function splitPath(path: string): string[] {
-  return path.split(".").map((segment) => segment.trim()).filter(Boolean);
+async function resolveWorkflowLocalFile(
+  workflowPath: string,
+  requestedPath: string,
+): Promise<string> {
+  const baseDir = workflowPath.replace(/[\\/][^\\/]+$/, "");
+  const resolvedBaseDir = await Deno.realPath(baseDir || ".");
+  const joinedPath = isAbsolute(requestedPath)
+    ? requestedPath
+    : resolveRelativePath(workflowPath, requestedPath);
+  const resolvedPath = await Deno.realPath(joinedPath);
+  const relativePath = relative(resolvedBaseDir, resolvedPath);
+  if (relativePath.startsWith("..") || isAbsolute(relativePath)) {
+    throw new Error(
+      `Lua script file '${requestedPath}' must stay within workflow directory '${resolvedBaseDir}'`,
+    );
+  }
+  return resolvedPath;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -388,59 +411,6 @@ function requireType(
   return value;
 }
 
-function setValueAtPathCreate(
-  root: unknown,
-  path: string,
-  value: unknown,
-): unknown {
-  const clone = structuredClone(root ?? {});
-  const parts = splitPath(path);
-  if (parts.length === 0) {
-    return structuredClone(value);
-  }
-
-  if (!clone || typeof clone !== "object" || Array.isArray(clone)) {
-    throw new Error(`Path '${path}' requires an object root`);
-  }
-
-  let current: Record<string, unknown> = clone as Record<string, unknown>;
-  for (let index = 0; index < parts.length - 1; index++) {
-    const part = parts[index];
-    const next = current[part];
-    if (next === undefined) {
-      current[part] = {};
-    } else if (!next || typeof next !== "object" || Array.isArray(next)) {
-      throw new Error(`Path '${path}' is not traversable at '${part}'`);
-    }
-    current = current[part] as Record<string, unknown>;
-  }
-
-  current[parts[parts.length - 1]] = structuredClone(value);
-  return clone;
-}
-
-function deleteValueAtPath(root: unknown, path: string): unknown {
-  const clone = structuredClone(root ?? {});
-  const parts = splitPath(path);
-  if (parts.length === 0) return clone;
-  if (!clone || typeof clone !== "object" || Array.isArray(clone)) {
-    throw new Error(`Path '${path}' requires an object root`);
-  }
-
-  let current: Record<string, unknown> = clone as Record<string, unknown>;
-  for (let index = 0; index < parts.length - 1; index++) {
-    const part = parts[index];
-    const next = current[part];
-    if (!next || typeof next !== "object" || Array.isArray(next)) {
-      return clone;
-    }
-    current = next as Record<string, unknown>;
-  }
-
-  delete current[parts[parts.length - 1]];
-  return clone;
-}
-
 function pickPaths(root: unknown, paths: unknown): Record<string, unknown> {
   let out: Record<string, unknown> = {};
   for (const path of coerceStringList(paths, "Datagen.pick")) {
@@ -475,10 +445,10 @@ async function resolveLuaScript(
   }
 
   const filePath = stage.lua.filePath ?? "";
-  const joinedPath = isAbsolutePath(filePath)
-    ? filePath
-    : resolveRelativePath(workflowPath, filePath);
-  const resolvedFilePath = await Deno.realPath(joinedPath);
+  const resolvedFilePath = await resolveWorkflowLocalFile(
+    workflowPath,
+    filePath,
+  );
   const scriptText = await Deno.readTextFile(resolvedFilePath);
   return { scriptText, resolvedFilePath };
 }
