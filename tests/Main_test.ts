@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { relative } from "@std/path";
 import { executeWorkflowFile } from "../lib/WorkflowRuntime.ts";
 
@@ -997,19 +997,20 @@ stages:
       assertEquals(seenPayloads[0].extra_body, undefined);
       assertEquals(seenPayloads[1].think, undefined);
       assertEquals(seenPayloads[1].reasoning_effort, "low");
-      assertEquals(seenPayloads[1].extra_body, {
-        reasoning: { enabled: true },
-      });
-      assertEquals(seenPayloads[2].think, false);
-      assertEquals(seenPayloads[2].encapsulate_thinking, false);
-      assertEquals(seenPayloads[2].reasoning_format, "none");
-      assertEquals(seenPayloads[2].reasoning_effort, "none");
+      assertEquals(seenPayloads[1].extra_body, undefined);
+      assertEquals(seenPayloads[1].reasoning, { enabled: true });
+      assertEquals(seenPayloads[2].think, undefined);
+      assertEquals(seenPayloads[2].encapsulate_thinking, undefined);
+      assertEquals(seenPayloads[2].reasoning_format, undefined);
+      assertEquals(seenPayloads[2].reasoning_effort, undefined);
       assertEquals(seenPayloads[2].extra_body, undefined);
-      assertEquals(seenPayloads[3].think, false);
-      assertEquals(seenPayloads[3].encapsulate_thinking, false);
-      assertEquals(seenPayloads[3].reasoning_format, "none");
-      assertEquals(seenPayloads[3].reasoning_effort, "none");
+      assertEquals(seenPayloads[2].reasoning, undefined);
+      assertEquals(seenPayloads[3].think, undefined);
+      assertEquals(seenPayloads[3].encapsulate_thinking, undefined);
+      assertEquals(seenPayloads[3].reasoning_format, undefined);
+      assertEquals(seenPayloads[3].reasoning_effort, undefined);
       assertEquals(seenPayloads[3].extra_body, undefined);
+      assertEquals(seenPayloads[3].reasoning, undefined);
     } finally {
       await server.close();
       for (const pipelinePath of pipelinePaths) {
@@ -1098,7 +1099,7 @@ stages:
       const responseFormat = lastPayload?.response_format as
         | { type?: string }
         | undefined;
-      assertEquals(responseFormat?.type, "json_object");
+      assertEquals(responseFormat?.type, "json_schema");
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -1399,6 +1400,9 @@ Deno.test({
   permissions: { run: true, read: true, write: true },
   async fn() {
     const pipelinePath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-output-missing-model-",
+    });
 
     try {
       await Deno.writeTextFile(
@@ -1419,8 +1423,16 @@ stages:
           "main.ts",
           "--console",
           "full",
+          "--output-dir",
+          outputDir,
+          "--out",
+          `${outputDir}/report.json`,
           pipelinePath,
         ],
+        env: {
+          DATAGEN_MODEL: "",
+          OLLAMA_MODEL: "",
+        },
         stdout: "piped",
         stderr: "piped",
       });
@@ -1432,6 +1444,7 @@ stages:
       assertStringIncludes(stderr, "Model is required");
     } finally {
       await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
     }
   },
 });
@@ -1562,7 +1575,7 @@ Deno.test({
     let callIndex = 0;
     const server = startLocalServer(async () => {
       callIndex++;
-      if (callIndex === 1) {
+      if (callIndex === 2) {
         queueMicrotask(() => abortController.abort());
       }
       return Response.json({
@@ -1656,7 +1669,7 @@ stages:
       assertEquals(checkpoint.nextRecordOffset, 1);
       assertEquals(outputLines.length, 1);
       assertStringIncludes(outputLines[0], "Rewritten 1");
-      assertEquals(callIndex, 1);
+      assertEquals(callIndex, 2);
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -1743,9 +1756,11 @@ stages:
 
       const output = await command.output();
       const stdout = new TextDecoder().decode(output.stdout).trim();
-      const report = JSON.parse(stdout);
+      const stderr = new TextDecoder().decode(output.stderr).trim();
+      const report = JSON.parse(stderr);
 
       assertEquals(output.code, 3);
+      assertEquals(stdout, "");
       assertEquals(report.ok, false);
       assertEquals(report.result.failedStage.error.kind, "model_call_failed");
       assertEquals(report.result.failedStage.error.retryable, false);
@@ -3758,6 +3773,10 @@ stages:
           "main.ts",
           "--console",
           "full",
+          "--output-dir",
+          outputDir,
+          "--out",
+          `${outputDir}/task.report.json`,
           pipelinePath,
         ],
         stdout: "piped",
@@ -3881,6 +3900,10 @@ stages:
           "main.ts",
           "--console",
           "full",
+          "--output-dir",
+          outputDir,
+          "--out",
+          `${outputDir}/report.json`,
           pipelinePath,
         ],
         stdout: "piped",
@@ -4159,9 +4182,11 @@ stages:
         stderr: "piped",
       }).output();
 
-      const report = JSON.parse(new TextDecoder().decode(output.stdout).trim());
+      const stdout = new TextDecoder().decode(output.stdout).trim();
+      const report = JSON.parse(new TextDecoder().decode(output.stderr).trim());
 
       assertEquals(output.code, 3);
+      assertEquals(stdout, "");
       assertEquals(report.ok, false);
       assertEquals(report.result.ok, false);
       assertEquals(report.result.failedStage.stageIdentifier, "lua_stage");
@@ -4172,6 +4197,335 @@ stages:
     } finally {
       await Deno.remove(pipelinePath).catch(() => {});
       await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts prints help to stdout and exits 0",
+  permissions: { run: true, read: true },
+  async fn() {
+    const output = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-read",
+        "--allow-write",
+        "--allow-env",
+        "--allow-net",
+        "--allow-sys=hostname",
+        "main.ts",
+        "--help",
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(output.code, 0);
+    assertEquals(new TextDecoder().decode(output.stderr).trim(), "");
+    assertStringIncludes(new TextDecoder().decode(output.stdout), "Usage:");
+  },
+});
+
+Deno.test({
+  name: "main.ts writes bare filename --out report paths relative to CWD",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const server = startLocalServer(() =>
+      Response.json({
+        choices: [{ message: { content: "ok" } }],
+      })
+    );
+    const workDir = await Deno.makeTempDir({ prefix: "datagen-cwd-out-" });
+    const pipelinePath = `${workDir}/bare.pipeline.yaml`;
+    const mainScript = `${Deno.cwd()}/main.ts`;
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: bare-out-run
+model: yaml-model
+endpoint: ${server.baseUrl}
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: seed
+    instructions: Say ok
+`,
+      );
+      const output = await new Deno.Command(Deno.execPath(), {
+        cwd: workDir,
+        args: [
+          "run",
+          "--allow-read",
+          "--allow-write",
+          "--allow-net",
+          "--allow-env",
+          "--allow-sys=hostname",
+          mainScript,
+          "--console",
+          "quiet",
+          "--out",
+          "report.json",
+          pipelinePath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(output.code, 0);
+      const report = JSON.parse(
+        await Deno.readTextFile(`${workDir}/report.json`),
+      );
+      assertEquals(report.ok, true);
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeWorkflowFile continues writing checkpoints on --resume without --checkpoint-every and rejects non-streaming resume",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    const server = startLocalServer(() =>
+      Response.json({
+        choices: [{ message: { content: "Rewritten turn" } }],
+      })
+    );
+    const workDir = await Deno.makeTempDir({ prefix: "datagen-resume-ckpt-" });
+    const inputPath = `${workDir}/input.jsonl`;
+    const pipelinePath = `${workDir}/stream.pipeline.yaml`;
+    const nonStreamingPath = `${workDir}/batch.pipeline.yaml`;
+    const checkpointPath = `${workDir}/stream-resume.checkpoint.json`;
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        [
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q1" },
+              { from: "gpt", value: "A1" },
+            ],
+          }),
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q2" },
+              { from: "gpt", value: "A2" },
+            ],
+          }),
+        ].join("\n"),
+      );
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: stream-resume
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: rewrite
+    mode: record_transform
+    instructions: Rewrite
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles: [gpt]
+`,
+      );
+      await Deno.writeTextFile(
+        `${workDir}/stream-resume.jsonl`,
+        JSON.stringify({
+          conversations: [
+            { from: "human", value: "Q1" },
+            { from: "gpt", value: "Prior" },
+          ],
+        }) + "\n",
+      );
+      await Deno.writeTextFile(
+        checkpointPath,
+        JSON.stringify({
+          version: 1,
+          pipelinePath,
+          outputJsonlPath: `${workDir}/stream-resume.jsonl`,
+          stageIdentifier: "rewrite",
+          inputPath,
+          nextRecordOffset: 1,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+
+      const resumed = await executeWorkflowFile({
+        pipelinePath,
+        overrides: { resumePath: checkpointPath },
+      });
+      assertEquals(resumed.result.ok, true);
+      const updatedCheckpoint = JSON.parse(
+        await Deno.readTextFile(checkpointPath),
+      );
+      assertEquals(updatedCheckpoint.nextRecordOffset, 2);
+
+      await Deno.writeTextFile(
+        nonStreamingPath,
+        `
+name: non-streaming
+model: yaml-model
+endpoint: ${server.baseUrl}
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: seed
+    instructions: Seed
+`,
+      );
+      await assertRejects(
+        () =>
+          executeWorkflowFile({
+            pipelinePath: nonStreamingPath,
+            overrides: { checkpointEvery: 1 },
+          }),
+        Error,
+        "--resume and --checkpoint-every are only supported",
+      );
+      const nonStreamingCheckpointPath =
+        `${workDir}/non-streaming.checkpoint.json`;
+      await Deno.writeTextFile(
+        nonStreamingCheckpointPath,
+        JSON.stringify({
+          version: 1,
+          pipelinePath: nonStreamingPath,
+          outputJsonlPath: `${workDir}/non-streaming.jsonl`,
+          stageIdentifier: "seed",
+          nextRecordOffset: 1,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      await assertRejects(
+        () =>
+          executeWorkflowFile({
+            pipelinePath: nonStreamingPath,
+            overrides: { resumePath: nonStreamingCheckpointPath },
+          }),
+        Error,
+        "--resume and --checkpoint-every are only supported",
+      );
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeWorkflowFile skips child pipeline.input load on workflow_delegate pipeline_input and omits JSONL when final stage is skipped",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    const server = startLocalServer(() =>
+      Response.json({
+        choices: [{ message: { content: "child-ok" } }],
+      })
+    );
+    const workDir = await Deno.makeTempDir({
+      prefix: "datagen-delegate-skip-",
+    });
+    const childPath = `${workDir}/child.pipeline.yaml`;
+    const parentPath = `${workDir}/parent.pipeline.yaml`;
+    const skippedPath = `${workDir}/skipped.pipeline.yaml`;
+    try {
+      await Deno.writeTextFile(
+        childPath,
+        `
+name: child-workflow
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${workDir.replace(/\\/g, "/")}/does-not-exist.jsonl
+  format: jsonl
+stages:
+  - id: consume
+    instructions: Process delegated pipeline_input records
+    input:
+      source: pipeline_input
+`,
+      );
+      await Deno.writeTextFile(
+        parentPath,
+        `
+name: parent-workflow
+model: yaml-model
+endpoint: ${server.baseUrl}
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: seed
+    mode: lua
+    instructions: Emit array
+    lua:
+      source: inline
+      code: 'return { { item = "a" } }'
+  - id: delegate_stage
+    mode: workflow_delegate
+    dependsOn: [seed]
+    instructions: Call child
+    delegate:
+      workflowPath: ./child.pipeline.yaml
+      inputFromPath: outputsByStage.seed
+      inputAs: pipeline_input
+`,
+      );
+      const delegatedRun = await executeWorkflowFile({
+        pipelinePath: parentPath,
+        overrides: {},
+      });
+      assertEquals(delegatedRun.result.ok, true);
+      assertEquals(
+        delegatedRun.result.outputsByStage.delegate_stage,
+        "child-ok",
+      );
+
+      await Deno.writeTextFile(
+        skippedPath,
+        `
+name: skipped-final
+model: yaml-model
+endpoint: ${server.baseUrl}
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: gate
+    mode: lua
+    instructions: Emit false
+    lua:
+      source: inline
+      code: 'return { run = false }'
+  - id: optional_final
+    mode: lua
+    dependsOn: [gate]
+    instructions: Skipped stage
+    when:
+      path: outputsByStage.gate.run
+      equals: true
+    lua:
+      source: inline
+      code: 'return { done = true }'
+`,
+      );
+      const skippedRun = await executeWorkflowFile({
+        pipelinePath: skippedPath,
+        overrides: {},
+      });
+      assertEquals(skippedRun.result.ok, true);
+      assertEquals(
+        skippedRun.result.stageStatuses.optional_final,
+        "skipped",
+      );
+      const jsonl = await Deno.readTextFile(skippedRun.outputJsonlPath);
+      assertEquals(jsonl, "");
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
     }
   },
 });

@@ -24,7 +24,8 @@ export function parsePipelineYaml(yamlText: string): PipelineDocumentInput {
   try {
     parsed = parse(yamlText);
   } catch (error) {
-    throw new PipelineParseError("Failed to parse pipeline YAML", {
+    const detail = error instanceof Error ? `: ${error.message}` : "";
+    throw new PipelineParseError(`Failed to parse pipeline YAML${detail}`, {
       cause: error,
     });
   }

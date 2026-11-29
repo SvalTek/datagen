@@ -6,27 +6,29 @@ export function toCompletionSettings(
   options: unknown,
 ): CompletionSettings | undefined {
   if (!isRecord(options)) return undefined;
-  return {
-    max_tokens: typeof options.max_tokens === "number"
-      ? options.max_tokens
-      : undefined,
-    temperature: typeof options.temperature === "number"
-      ? options.temperature
-      : undefined,
-    num_ctx: typeof options.num_ctx === "number" ? options.num_ctx : undefined,
-    top_p: typeof options.top_p === "number" ? options.top_p : undefined,
-    top_k: typeof options.top_k === "number" ? options.top_k : undefined,
-    min_p: typeof options.min_p === "number" ? options.min_p : undefined,
-    think: typeof options.think === "boolean" ? options.think : undefined,
-    reasoning_mode: options.reasoning_mode === "off" ||
-        options.reasoning_mode === "think" ||
-        options.reasoning_mode === "openai"
-      ? options.reasoning_mode
-      : undefined,
-    reasoning_effort: typeof options.reasoning_effort === "string"
-      ? options.reasoning_effort
-      : undefined,
-  };
+  const settings: CompletionSettings = {};
+  if (typeof options.max_tokens === "number") {
+    settings.max_tokens = options.max_tokens;
+  }
+  if (typeof options.temperature === "number") {
+    settings.temperature = options.temperature;
+  }
+  if (typeof options.num_ctx === "number") settings.num_ctx = options.num_ctx;
+  if (typeof options.top_p === "number") settings.top_p = options.top_p;
+  if (typeof options.top_k === "number") settings.top_k = options.top_k;
+  if (typeof options.min_p === "number") settings.min_p = options.min_p;
+  if (typeof options.think === "boolean") settings.think = options.think;
+  if (
+    options.reasoning_mode === "off" ||
+    options.reasoning_mode === "think" ||
+    options.reasoning_mode === "openai"
+  ) {
+    settings.reasoning_mode = options.reasoning_mode;
+  }
+  if (typeof options.reasoning_effort === "string") {
+    settings.reasoning_effort = options.reasoning_effort;
+  }
+  return Object.keys(settings).length > 0 ? settings : undefined;
 }
 
 export function parseJsonValue(raw: string, helperName: string): unknown {
@@ -58,6 +60,27 @@ export function parseRetryOptions(options: unknown): {
   return { maxAttempts, backoffMs };
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function sleep(ms: number, abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted) {
+    return Promise.reject(
+      abortSignal.reason instanceof Error
+        ? abortSignal.reason
+        : new DOMException("Operation aborted", "AbortError"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      abortSignal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        abortSignal?.reason instanceof Error
+          ? abortSignal.reason
+          : new DOMException("Operation aborted", "AbortError"),
+      );
+    };
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

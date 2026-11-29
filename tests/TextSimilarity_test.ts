@@ -96,4 +96,9 @@ Deno.test("TextSimilarity handles empty-string edge cases", () => {
     calculateTextSimilarity("", "", { mode: "detailed" }).similarity,
     1,
   );
+  assertEquals(
+    calculateTextSimilarity("ok", "hi", { mode: "detailed" }).similarity,
+    0,
+  );
+  assertEquals(calculateTextSimilarity("???", "!!!").similarity, 0);
 });

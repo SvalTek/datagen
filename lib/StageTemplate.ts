@@ -9,18 +9,18 @@
  * (at your option) any later version.
  */
 
-import type { ConfigureOptions } from "nunjucks";
+import type { ConfigureOptions, Environment } from "nunjucks";
 import type { LlmRunsByStage } from "./llm/types.ts";
 
-let nunjucksEnvPromise: Promise<any> | null = null;
+let nunjucksEnvPromise: Promise<Environment> | null = null;
 
-async function getNunjucksEnv(): Promise<any> {
+async function getNunjucksEnv(): Promise<Environment> {
   if (nunjucksEnvPromise) return await nunjucksEnvPromise;
 
   nunjucksEnvPromise = (async () => {
     const nunjucks = await import("nunjucks");
     return new nunjucks.Environment(
-      undefined,
+      [],
       {
         autoescape: false,
         trimBlocks: true,
@@ -28,7 +28,10 @@ async function getNunjucksEnv(): Promise<any> {
         throwOnUndefined: false,
       } satisfies ConfigureOptions,
     );
-  })();
+  })().catch((error) => {
+    nunjucksEnvPromise = null;
+    throw error;
+  });
 
   return await nunjucksEnvPromise;
 }
@@ -62,12 +65,11 @@ export async function renderStageField(
     outputsByStage[prior.stageIdentifier] = prior.output;
   }
 
-  const templateContext: Record<string, unknown> = {};
+  const templateContext: Record<string, unknown> = {
+    outputsByStage,
+  };
   if (context.initialContext !== undefined) {
     templateContext.initialContext = context.initialContext;
-  }
-  if (Object.keys(outputsByStage).length > 0) {
-    templateContext.outputsByStage = outputsByStage;
   }
   if (context.currentIterItem !== undefined) {
     templateContext.currentIterItem = context.currentIterItem;

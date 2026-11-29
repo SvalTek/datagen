@@ -51,6 +51,10 @@ export interface LuaLlmRequestResult {
   commit(): void;
 }
 
+export interface LuaLlmRequestMeta {
+  exampleOffset?: number;
+}
+
 export interface ExecuteLuaStageInput {
   stage: StageInput;
   stageIdentifier: string;
@@ -58,9 +62,11 @@ export interface ExecuteLuaStageInput {
   workflowPath: string;
   context: LuaStageExecutionContext;
   pipelineRuntime?: LuaRuntimeOptionsInput;
+  abortSignal?: AbortSignal;
   llmRequest?: (
     prompt: string,
     options?: CompletionSettings,
+    meta?: LuaLlmRequestMeta,
   ) => Promise<LuaLlmRequestResult>;
 }
 
@@ -101,6 +107,7 @@ export interface StageBindingContext {
   runtime: Required<LuaRuntimeOptionsInput>;
   resolvedFilePath?: string;
 }
+
 export class LuaDiagnostics {
   readonly warnings: LuaStageWarning[] = [];
   readonly infos: LuaStageInfo[] = [];

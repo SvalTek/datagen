@@ -12,7 +12,7 @@ import { type AgentRunResult, toAgentRunResult } from "./agent_result.ts";
 export const STAGE_GENERATION_SYSTEM = [
   "You execute one stage of a Datagen dataset-generation workflow.",
   "The request is provided in tagged blocks in the following user message:",
-  "<instructions>, <rules>, <examples>, and <input>.",
+  "<context>, <examples>, <rules>, <instructions>, <previous_attempt>, and <input>.",
   "<input> is the current turn for this call. Follow the <instructions> block; it",
   "defines the task and the required output.",
 ].join("\n");
@@ -25,13 +25,15 @@ export const STAGE_GENERATION_INSTRUCTIONS = [
 export interface StageGenerationInput<T = string> {
   prompt: string;
   systemPrompt?: string;
-  instructions: string;
+  instructions?: string;
   messageHistory?: ModelMessage[];
   historyTokenBudget?: number;
   schema?: ZodType<T>;
   outputMode?: OutputMode;
   settings?: CompletionSettings;
   coordinates?: LlmCallCoordinates;
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export class StageGenerationAgent {
@@ -40,6 +42,15 @@ export class StageGenerationAgent {
     private readonly model: LlmModelConfig,
   ) {}
 
+  run(
+    input: Omit<StageGenerationInput<string>, "schema" | "outputMode">,
+  ): Promise<AgentRunResult<string>>;
+  run<T>(
+    input: StageGenerationInput<T> & { schema: ZodType<T> },
+  ): Promise<AgentRunResult<T>>;
+  run<T>(
+    input: StageGenerationInput<T>,
+  ): Promise<AgentRunResult<T | string>>;
   async run<T>(
     input: StageGenerationInput<T>,
   ): Promise<AgentRunResult<T | string>> {
@@ -57,6 +68,8 @@ export class StageGenerationAgent {
           outputMode: input.outputMode,
           settings: input.settings,
           coordinates: input.coordinates,
+          abortSignal: input.abortSignal,
+          timeoutMs: input.timeoutMs,
         }),
       );
     }
@@ -71,6 +84,8 @@ export class StageGenerationAgent {
         historyTokenBudget: input.historyTokenBudget,
         settings: input.settings,
         coordinates: input.coordinates,
+        abortSignal: input.abortSignal,
+        timeoutMs: input.timeoutMs,
       }),
     );
   }

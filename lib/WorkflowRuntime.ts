@@ -16,6 +16,7 @@ import type {
   LlmExecutionHooks,
   LlmModelConfig,
   LlmRunsByStage,
+  LlmStageRuns,
 } from "./llm/types.ts";
 import {
   addLlmUsage,
@@ -30,13 +31,14 @@ import {
 } from "./InputDatasetLoader.ts";
 import { rewriteConversationRecord } from "./ConversationRewrite.ts";
 import { validateStageValue } from "./StageValidator.ts";
+import { ensureParentDir, resolveTaskName, stringifyJson } from "./RunUtils.ts";
 import type {
   PipelineDocument,
   PipelineProvider,
   StageInput,
 } from "../structures/TaskSchema.ts";
 import type { CliReporter } from "./CliReporter.ts";
-import { isAbsolute, relative, resolve } from "@std/path";
+import { dirname, isAbsolute, relative, resolve } from "@std/path";
 
 export interface WorkflowRunOverrides {
   model?: string;
@@ -61,6 +63,7 @@ export interface DelegationContext {
 
 export interface ExecuteWorkflowFileInput {
   pipelinePath: string;
+  pipeline?: PipelineDocument;
   overrides: WorkflowRunOverrides;
   initialContext?: unknown;
   pipelineInputRecordsOverride?: unknown[];
@@ -112,27 +115,12 @@ async function resolveCanonicalWorkflowPath(path: string): Promise<string> {
   }
 }
 
-function stringifyJson(value: unknown): string {
-  return JSON.stringify(
-    value,
-    (_key, currentValue) => {
-      if (currentValue instanceof Error) {
-        return {
-          name: currentValue.name,
-          message: currentValue.message,
-        };
-      }
-      return currentValue;
-    },
-    2,
-  );
-}
-
 function canUseStreamingRecordTransform(
   stages: StageInput[],
 ): boolean {
   if (stages.length !== 1) return false;
   const stage = stages[0];
+  if (stage.when) return false;
   if ((stage.mode ?? "batch") !== "record_transform") return false;
   if (!stage.transform || stage.transform.kind !== "conversation_rewrite") {
     return false;
@@ -145,6 +133,7 @@ function stageIdentifier(stage: StageInput, index: number): string {
 }
 
 function toJsonl(output: unknown): string {
+  if (output === undefined) return "";
   if (Array.isArray(output)) {
     return output.map((item) => JSON.stringify(item)).join("\n");
   }
@@ -152,31 +141,14 @@ function toJsonl(output: unknown): string {
 }
 
 function normalizeComparablePath(path: string): string {
-  return resolve(path).replace(/\\/g, "/");
+  const normalized = resolve(path).replace(/\\/g, "/");
+  return Deno.build.os === "windows" ? normalized.toLowerCase() : normalized;
 }
 
 function isPathInside(parent: string, child: string): boolean {
   const relativePath = relative(resolve(parent), resolve(child));
   return relativePath === "" ||
     (!relativePath.startsWith("..") && !isAbsolute(relativePath));
-}
-
-function resolveTaskName(
-  pipelineName: string | undefined,
-  pipelinePath: string,
-): string {
-  if (pipelineName?.trim()) {
-    const trimmed = pipelineName.trim();
-    if (/[\\/]/.test(trimmed)) {
-      throw new Error(
-        "Pipeline name must not contain path separators because it is used for artifact filenames",
-      );
-    }
-    return trimmed;
-  }
-  const pathParts = pipelinePath.split(/[/\\]/);
-  const fileName = pathParts[pathParts.length - 1] || "task";
-  return fileName.replace(/\.[^.]+$/, "") || "task";
 }
 
 function resolveArtifactPath(outputDir: string, fileName: string): string {
@@ -188,11 +160,6 @@ function resolveArtifactPath(outputDir: string, fileName: string): string {
     );
   }
   return artifactPath;
-}
-
-function ensureParentDir(path: string): Promise<void> {
-  const parent = path.replace(/[\\/][^\\/]+$/, "");
-  return Deno.mkdir(parent, { recursive: true }).catch(() => {});
 }
 
 function resolveApiKey(
@@ -262,10 +229,50 @@ function resolveProvider(
   return "openai";
 }
 
+function resolveEndpoint(
+  provider: PipelineProvider,
+  cliValue: string | undefined,
+  pipelineValue: string | undefined,
+): string {
+  const envVars = provider === "ollama"
+    ? ["DATAGEN_OLLAMA_ENDPOINT", "OLLAMA_HOST"]
+    : ["DATAGEN_OPENAI_ENDPOINT"];
+  return resolvePreferredValue(cliValue, pipelineValue, envVars) ??
+    "http://localhost:11434";
+}
+
+function validateCheckpointLlmRuns(raw: unknown): LlmRunsByStage | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Checkpoint llmRunsByStage must be an object");
+  }
+  const output: LlmRunsByStage = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(
+        `Checkpoint llmRunsByStage['${key}'] must be an object`,
+      );
+    }
+    const candidate = entry as Partial<LlmStageRuns>;
+    if (!Array.isArray(candidate.runs)) {
+      throw new Error(
+        `Checkpoint llmRunsByStage['${key}'].runs must be an array`,
+      );
+    }
+    if (!candidate.totals || typeof candidate.totals !== "object") {
+      throw new Error(
+        `Checkpoint llmRunsByStage['${key}'].totals must be an object`,
+      );
+    }
+    output[key] = entry as LlmStageRuns;
+  }
+  return output;
+}
+
 async function loadRunCheckpoint(path: string): Promise<RunCheckpoint> {
   const text = await Deno.readTextFile(path);
   const parsed = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Checkpoint file must contain a JSON object");
   }
   const candidate = parsed as Record<string, unknown>;
@@ -300,34 +307,32 @@ async function loadRunCheckpoint(path: string): Promise<RunCheckpoint> {
     updatedAt: typeof candidate.updatedAt === "string"
       ? candidate.updatedAt
       : new Date().toISOString(),
-    llmRunsByStage: candidate.llmRunsByStage &&
-        typeof candidate.llmRunsByStage === "object"
-      ? candidate.llmRunsByStage as LlmRunsByStage
-      : undefined,
+    llmRunsByStage: validateCheckpointLlmRuns(candidate.llmRunsByStage),
   };
 }
 
-async function writeRunCheckpoint(
+async function writeFileAtomically(
   path: string,
-  checkpoint: RunCheckpoint,
+  content: string,
 ): Promise<void> {
   await ensureParentDir(path);
   const tempPath = `${path}.tmp-${crypto.randomUUID()}`;
-  await Deno.writeTextFile(tempPath, JSON.stringify(checkpoint, null, 2));
-  await Deno.rename(tempPath, path);
+  try {
+    await Deno.writeTextFile(tempPath, content);
+    await Deno.rename(tempPath, path);
+  } catch (error) {
+    await Deno.remove(tempPath).catch(() => {});
+    throw error;
+  }
 }
 
-/**
- * Truncate a JSONL output file to the expected number of records during resume.
- *
- * @remarks
- * **Memory limitation**: This function reads the entire output file into memory
- * (`Deno.readTextFile`) and splits by newline. For very large JSONL files
- * (hundreds of megabytes), this can consume significant heap. If resume
- * performance for large outputs becomes a bottleneck, this should be refactored
- * to a streaming read approach (e.g. reading line by line with a buffered
- * reader) paired with a streaming write.
- */
+function writeRunCheckpoint(
+  path: string,
+  checkpoint: RunCheckpoint,
+): Promise<void> {
+  return writeFileAtomically(path, JSON.stringify(checkpoint, null, 2));
+}
+
 async function reconcileOutputJsonlToRecordCount(
   path: string,
   expectedRecords: number,
@@ -358,7 +363,7 @@ async function reconcileOutputJsonlToRecordCount(
   }
 
   if (lines.length === expectedRecords) return;
-  await Deno.writeTextFile(
+  await writeFileAtomically(
     path,
     expectedRecords === 0
       ? ""
@@ -375,6 +380,7 @@ async function runStreamingRecordTransform(
     inputRecords: AsyncGenerator<unknown>;
     llmExecutor: LlmAgentExecutor;
     modelConfig: LlmModelConfig;
+    initialContext?: unknown;
     initialLlmRunsByStage?: LlmRunsByStage;
     completionOptions: CompletionSettings;
     reporter?: CliReporter;
@@ -407,6 +413,7 @@ async function runStreamingRecordTransform(
   };
 
   if (input.writeArtifacts && !input.appendOutput) {
+    await ensureParentDir(input.outputJsonlPath);
     await Deno.writeTextFile(input.outputJsonlPath, "");
   }
 
@@ -419,6 +426,21 @@ async function runStreamingRecordTransform(
     total: input.totalRecords,
     warningsSoFar: warnings.length,
   });
+
+  const persistCheckpoint = async () => {
+    if (input.writeArtifacts && input.checkpointPath) {
+      await writeRunCheckpoint(input.checkpointPath, {
+        pipelinePath: input.resolvedPipelinePath,
+        inputPath: input.inputPath,
+        stageIdentifier: input.stageIdentifier,
+        nextRecordOffset: input.checkpointBaseOffset + processedCount,
+        outputJsonlPath: input.outputJsonlPath,
+        updatedAt: new Date().toISOString(),
+        llmRunsByStage,
+      });
+    }
+  };
+
   const buildInterruptedResult = async (): Promise<
     StageExecutionResult & { processedCount: number }
   > => {
@@ -435,6 +457,7 @@ async function runStreamingRecordTransform(
       stageStatus: "executed",
       promptSnapshot: "",
       inputContextSnapshot: {
+        initialContext: input.initialContext,
         priorStageOutputs: [],
       },
       error: executionError,
@@ -445,17 +468,7 @@ async function runStreamingRecordTransform(
       processedCount,
       interrupted: true,
     };
-    if (input.writeArtifacts && input.checkpointPath) {
-      await writeRunCheckpoint(input.checkpointPath, {
-        pipelinePath: input.resolvedPipelinePath,
-        inputPath: input.inputPath,
-        stageIdentifier: input.stageIdentifier,
-        nextRecordOffset: input.checkpointBaseOffset + processedCount,
-        outputJsonlPath: input.outputJsonlPath,
-        updatedAt: new Date().toISOString(),
-        llmRunsByStage,
-      });
-    }
+    await persistCheckpoint();
     return {
       ok: false,
       traces,
@@ -479,30 +492,44 @@ async function runStreamingRecordTransform(
       return await buildInterruptedResult();
     }
 
-    const recordIndex = processedCount;
+    const recordIndex = input.checkpointBaseOffset + processedCount;
     const inputContextSnapshot = {
+      initialContext: input.initialContext,
       currentIterItem: record,
       priorStageOutputs: [] as Array<
         { stageIdentifier: string; output: unknown }
       >,
     };
 
-    const rewriteResult = await rewriteConversationRecord(
-      record,
-      input.stage,
-      () => new ConversationRewriteAgent(input.llmExecutor, input.modelConfig),
-      input.completionOptions,
-      input.pipelinePath,
-      input.pipeline.luaRuntime,
-      undefined, // initialContext — not available at this call site
-      undefined, // outputsByStage — not available at this call site
-      undefined,
-      recordIndex,
-      true,
-      () => {},
-      llmRunsByStage,
-      () => new TextGenerationAgent(input.llmExecutor, input.modelConfig),
-    );
+    let rewriteResult;
+    try {
+      rewriteResult = await rewriteConversationRecord({
+        record,
+        stage: input.stage,
+        agentFactory: () =>
+          new ConversationRewriteAgent(input.llmExecutor, input.modelConfig),
+        textAgentFactory: () =>
+          new TextGenerationAgent(input.llmExecutor, input.modelConfig),
+        completionOptions: input.completionOptions,
+        workflowPath: input.pipelinePath,
+        pipelineRuntime: input.pipeline.luaRuntime,
+        initialContext: input.initialContext,
+        stageIndex: input.stageIndex,
+        recordIndex,
+        streamModelCalls: true,
+        llmRunsByStage,
+        abortSignal: input.abortSignal,
+      });
+    } catch (error) {
+      if (
+        (error instanceof DOMException && error.name === "AbortError") ||
+        input.abortSignal?.aborted
+      ) {
+        return await buildInterruptedResult();
+      }
+      throw error;
+    }
+
     for (const metadata of rewriteResult.llmRuns) {
       const current = llmRunsByStage[input.stageIdentifier] ?? {
         runs: [],
@@ -522,9 +549,22 @@ async function runStreamingRecordTransform(
 
     const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
       warning.kind === "model_call_failed" &&
-      isAuthorizationFailure(warning.message)
+      (warning.fatalAuthorization || isAuthorizationFailure(warning.message))
     );
     if (fatalRewriteWarning) {
+      const warningEntry = {
+        stageIdentifier: input.stageIdentifier,
+        stageIndex: input.stageIndex,
+        recordIndex,
+        turnIndex: fatalRewriteWarning.turnIndex,
+        attempt: fatalRewriteWarning.attempt,
+        maxAttempts: fatalRewriteWarning.maxAttempts,
+        kind: fatalRewriteWarning.kind,
+        message: fatalRewriteWarning.message,
+        validatorName: fatalRewriteWarning.validatorName,
+      };
+      warnings.push(warningEntry);
+      input.reporter?.onWarning(warningEntry);
       const executionError = {
         kind: "model_call_failed" as const,
         stageIdentifier: input.stageIdentifier,
@@ -559,6 +599,37 @@ async function runStreamingRecordTransform(
         },
         processedCount,
       };
+    }
+
+    const mappedRewriteWarnings = rewriteResult.warnings.map((warning) => ({
+      stageIdentifier: input.stageIdentifier,
+      stageIndex: input.stageIndex,
+      recordIndex,
+      turnIndex: warning.turnIndex,
+      attempt: warning.attempt,
+      maxAttempts: warning.maxAttempts,
+      kind: warning.kind,
+      message: warning.message,
+      validatorName: warning.validatorName,
+    }));
+    warnings.push(...mappedRewriteWarnings);
+    for (const warning of mappedRewriteWarnings) {
+      input.reporter?.onWarning(warning);
+    }
+
+    const mappedInfos = rewriteResult.infos.map((info) => ({
+      stageIdentifier: input.stageIdentifier,
+      stageIndex: input.stageIndex,
+      recordIndex,
+      turnIndex: info.turnIndex,
+      attempt: info.attempt,
+      maxAttempts: info.maxAttempts,
+      kind: info.kind,
+      message: info.message,
+    }));
+    infos.push(...mappedInfos);
+    for (const info of mappedInfos) {
+      input.reporter?.onInfo(info);
     }
 
     const recordValidationResult = validateStageValue(
@@ -609,6 +680,21 @@ async function runStreamingRecordTransform(
       };
     }
 
+    if (!recordValidationResult.success) {
+      const valWarnings = recordValidationResult.issues.map((issue) => ({
+        stageIdentifier: input.stageIdentifier,
+        stageIndex: input.stageIndex,
+        recordIndex,
+        kind: `validator_mismatch.${issue.kind}`,
+        message: issue.message,
+        validatorName: issue.ruleName?.trim() || undefined,
+      }));
+      warnings.push(...valWarnings);
+      for (const warning of valWarnings) {
+        input.reporter?.onWarning(warning);
+      }
+    }
+
     traces.push({
       stageIdentifier: `${input.stageIdentifier}[${recordIndex}]`,
       stageIndex: input.stageIndex,
@@ -622,52 +708,6 @@ async function runStreamingRecordTransform(
       subtraces: rewriteResult.traces,
       success: true,
     });
-
-    warnings.push(
-      ...rewriteResult.warnings.map((warning) => ({
-        stageIdentifier: input.stageIdentifier,
-        stageIndex: input.stageIndex,
-        recordIndex,
-        turnIndex: warning.turnIndex,
-        attempt: warning.attempt,
-        maxAttempts: warning.maxAttempts,
-        kind: warning.kind,
-        message: warning.message,
-        validatorName: warning.validatorName,
-      })),
-    );
-    if (!recordValidationResult.success) {
-      warnings.push(
-        ...recordValidationResult.issues.map((issue) => ({
-          stageIdentifier: input.stageIdentifier,
-          stageIndex: input.stageIndex,
-          recordIndex,
-          kind: `validator_mismatch.${issue.kind}`,
-          message: issue.message,
-          validatorName: issue.ruleName?.trim() || undefined,
-        })),
-      );
-    }
-
-    infos.push(
-      ...rewriteResult.infos.map((info) => ({
-        stageIdentifier: input.stageIdentifier,
-        stageIndex: input.stageIndex,
-        recordIndex,
-        turnIndex: info.turnIndex,
-        attempt: info.attempt,
-        maxAttempts: info.maxAttempts,
-        kind: info.kind,
-        message: info.message,
-      })),
-    );
-    for (
-      const info of infos.slice(
-        Math.max(0, infos.length - rewriteResult.infos.length),
-      )
-    ) {
-      input.reporter?.onInfo(info);
-    }
 
     if (input.writeArtifacts) {
       await Deno.writeTextFile(
@@ -688,20 +728,10 @@ async function runStreamingRecordTransform(
     });
 
     if (
-      input.writeArtifacts &&
-      input.checkpointPath &&
       input.checkpointEvery &&
       processedCount % input.checkpointEvery === 0
     ) {
-      await writeRunCheckpoint(input.checkpointPath, {
-        pipelinePath: input.resolvedPipelinePath,
-        inputPath: input.inputPath,
-        stageIdentifier: input.stageIdentifier,
-        nextRecordOffset: input.checkpointBaseOffset + processedCount,
-        outputJsonlPath: input.outputJsonlPath,
-        updatedAt: new Date().toISOString(),
-        llmRunsByStage,
-      });
+      await persistCheckpoint();
     }
 
     if (input.abortSignal?.aborted) {
@@ -714,17 +744,7 @@ async function runStreamingRecordTransform(
     processedCount,
   };
 
-  if (input.writeArtifacts && input.checkpointPath) {
-    await writeRunCheckpoint(input.checkpointPath, {
-      pipelinePath: input.resolvedPipelinePath,
-      inputPath: input.inputPath,
-      stageIdentifier: input.stageIdentifier,
-      nextRecordOffset: input.checkpointBaseOffset + processedCount,
-      outputJsonlPath: input.outputJsonlPath,
-      updatedAt: new Date().toISOString(),
-      llmRunsByStage,
-    });
-  }
+  await persistCheckpoint();
 
   return {
     ok: true,
@@ -780,9 +800,13 @@ function buildRunReport(
     remainingCount: input.remainingCount,
     startedAt: input.startedAt.toISOString(),
     endedAt: input.endedAt.toISOString(),
-    durationMs: input.endedAt.getTime() - input.startedAt.getTime(),
+    durationMs: input.endedAt.getTime() - startedAtMs(input.startedAt),
     result: input.result,
   };
+}
+
+function startedAtMs(date: Date): number {
+  return date.getTime();
 }
 
 function roundPct(value: number): number {
@@ -897,13 +921,21 @@ function buildStageMeta(
   );
 }
 
-function writeOutputJsonl(
-  outputJsonlPath: string,
-  output: unknown,
-): Promise<void> {
-  return Deno.writeTextFile(outputJsonlPath, `${toJsonl(output)}\n`, {
-    append: true,
-  });
+function buildCompletionOptions(
+  overrides: WorkflowRunOverrides,
+  pipeline: PipelineDocument,
+): CompletionSettings {
+  return {
+    max_tokens: overrides.completionOptions?.max_tokens ?? pipeline.maxTokens,
+    temperature: overrides.completionOptions?.temperature ??
+      pipeline.temperature,
+    num_ctx: overrides.completionOptions?.num_ctx ?? pipeline.numCtx,
+    top_p: overrides.completionOptions?.top_p ?? pipeline.topP,
+    top_k: overrides.completionOptions?.top_k ?? pipeline.topK,
+    min_p: overrides.completionOptions?.min_p ?? pipeline.minP,
+    reasoning_mode: pipeline.reasoningMode ?? "off",
+    reasoning_effort: pipeline.reasoningEffort,
+  };
 }
 
 export async function executeWorkflowFile(
@@ -913,7 +945,8 @@ export async function executeWorkflowFile(
   const resolvedWorkflowPath = await resolveCanonicalWorkflowPath(
     input.pipelinePath,
   );
-  const pipeline = await loadPipelineFromFile(input.pipelinePath);
+  const pipeline = input.pipeline ??
+    await loadPipelineFromFile(input.pipelinePath);
   const allowStreaming = input.allowStreaming ?? true;
   const writeArtifacts = input.writeArtifacts ?? true;
 
@@ -972,18 +1005,30 @@ export async function executeWorkflowFile(
     }
     : undefined;
 
-  const shouldUseStreamingPath = allowStreaming &&
-    !!effectiveInput &&
-    (effectiveInput.readMode === "stream" || !!input.overrides.resumePath ||
-      !!input.overrides.checkpointEvery) &&
+  const streamingCompatible = !!effectiveInput &&
     canUseStreamingRecordTransform(pipeline.stages);
+  const wantsResumeOrCheckpoint = Boolean(
+    input.overrides.resumePath || input.overrides.checkpointEvery,
+  );
+  if (wantsResumeOrCheckpoint && !streamingCompatible) {
+    throw new Error(
+      "--resume and --checkpoint-every are only supported for single-stage streaming-compatible record_transform workflows with pipeline.input",
+    );
+  }
+
+  const shouldUseStreamingPath = allowStreaming &&
+    streamingCompatible &&
+    (effectiveInput?.readMode === "stream" || wantsResumeOrCheckpoint);
+
   const repeatCount = pipeline.repeat ?? 1;
   if (shouldUseStreamingPath && repeatCount > 1) {
     throw new Error(
       "pipeline.repeat > 1 is not supported for streaming workflows",
     );
   }
-  const loadedInput = shouldUseStreamingPath
+
+  const hasOverrideRecords = input.pipelineInputRecordsOverride !== undefined;
+  const loadedInput = shouldUseStreamingPath || hasOverrideRecords
     ? undefined
     : effectiveInput
     ? await loadInputDataset(effectiveInput)
@@ -991,6 +1036,8 @@ export async function executeWorkflowFile(
   const streamingInputRecordCount = shouldUseStreamingPath && effectiveInput
     ? await countInputDatasetRecords(effectiveInput)
     : undefined;
+  const effectiveInputRecords = input.pipelineInputRecordsOverride ??
+    loadedInput?.records;
 
   const model = input.overrides.model ?? pipeline.model ??
     Deno.env.get("DATAGEN_MODEL") ??
@@ -1002,8 +1049,11 @@ export async function executeWorkflowFile(
   }
 
   const provider = resolveProvider(input.overrides.provider, pipeline.provider);
-  const endpoint = input.overrides.endpoint ?? pipeline.endpoint ??
-    Deno.env.get("DATAGEN_OPENAI_ENDPOINT") ?? "http://localhost:11434";
+  const endpoint = resolveEndpoint(
+    provider,
+    input.overrides.endpoint,
+    pipeline.endpoint,
+  );
   const apiKey = resolveApiKey(input.overrides, pipeline.apiKeyEnv);
   const httpReferer = resolvePreferredValue(
     input.overrides.httpReferer,
@@ -1021,13 +1071,15 @@ export async function executeWorkflowFile(
   if (writeArtifacts) {
     await Deno.mkdir(outputDir, { recursive: true });
   }
-  const normalizedOutputDir = outputDir.replace(/[\\/]+$/, "");
   const outputJsonlPath = resolveArtifactPath(
-    normalizedOutputDir,
+    outputDir,
     `${taskName}.jsonl`,
   );
   const reportPath = input.overrides.outputPath ??
-    resolveArtifactPath(normalizedOutputDir, `${taskName}.report.json`);
+    resolveArtifactPath(outputDir, `${taskName}.report.json`);
+  const checkpointPath = input.overrides.resumePath ??
+    resolveArtifactPath(outputDir, `${taskName}.checkpoint.json`);
+
   if (
     checkpoint?.outputJsonlPath &&
     normalizeComparablePath(checkpoint.outputJsonlPath) !==
@@ -1091,6 +1143,7 @@ export async function executeWorkflowFile(
     httpReferer,
     xTitle,
   };
+  const completionOptions = buildCompletionOptions(input.overrides, pipeline);
 
   const buildEngine = () =>
     new StageExecutionEngine({
@@ -1105,33 +1158,17 @@ export async function executeWorkflowFile(
       }),
       structuredOutputMode: pipeline.structuredOutputMode,
       globalParallelism: input.overrides.parallelism,
-      completionOptions: {
-        max_tokens: input.overrides.completionOptions?.max_tokens ??
-          pipeline.maxTokens,
-        temperature: input.overrides.completionOptions?.temperature ??
-          pipeline.temperature,
-        num_ctx: input.overrides.completionOptions?.num_ctx ??
-          pipeline.numCtx,
-        top_p: input.overrides.completionOptions?.top_p ??
-          pipeline.topP,
-        top_k: input.overrides.completionOptions?.top_k ??
-          pipeline.topK,
-        min_p: input.overrides.completionOptions?.min_p ??
-          pipeline.minP,
-        reasoning_mode: pipeline.reasoningMode ?? "off",
-        reasoning_effort: pipeline.reasoningEffort,
-      },
+      completionOptions,
       progress: {
         onProgress: (event) => input.reporter?.onProgress(event),
         onWarning: (warning) => input.reporter?.onWarning(warning),
         onInfo: (info) => input.reporter?.onInfo(info),
       },
       runDelegatedWorkflow: async (request) => {
-        const baseDir = resolvedWorkflowPath.replace(/[\\/][^\\/]+$/, "");
-        const joinedPath =
-          request.delegate.workflowPath.match(/^(?:[a-zA-Z]:)?[\\/]/)
-            ? request.delegate.workflowPath
-            : `${baseDir}/${request.delegate.workflowPath}`;
+        const baseDir = dirname(resolvedWorkflowPath);
+        const joinedPath = isAbsolute(request.delegate.workflowPath)
+          ? request.delegate.workflowPath
+          : resolve(baseDir, request.delegate.workflowPath);
         const resolvedChildPath = await Deno.realPath(joinedPath);
         if (delegation.ancestryWorkflowPaths.includes(resolvedChildPath)) {
           throw new Error(
@@ -1179,6 +1216,7 @@ export async function executeWorkflowFile(
           showThoughts: false,
           allowStreaming: false,
           writeArtifacts: false,
+          abortSignal: request.abortSignal ?? input.abortSignal,
           delegation: {
             depth: delegation.depth + 1,
             maxDepth: delegation.maxDepth,
@@ -1204,6 +1242,10 @@ export async function executeWorkflowFile(
       },
     });
 
+  const inputRecordCountForReport = shouldUseStreamingPath
+    ? streamingInputRecordCount
+    : effectiveInputRecords?.length;
+
   input.reporter?.startRun({
     pipelineName: pipeline.name,
     pipelinePath: input.pipelinePath,
@@ -1211,17 +1253,16 @@ export async function executeWorkflowFile(
     provider,
     endpoint,
     inputPath: effectiveInput?.path,
-    inputRecordCount: streamingInputRecordCount ?? loadedInput?.records.length,
+    inputRecordCount: inputRecordCountForReport,
     outputJsonlPath,
     stageCount: pipeline.stages.length,
     firstStageMode: pipeline.stages[0]?.mode ?? "batch",
   });
 
-  const checkpointPath = input.overrides.resumePath ??
-    `${normalizedOutputDir}/${taskName}.checkpoint.json`;
   const buildInterruptedResult = (
     stage: StageInput,
     stageIndex: number,
+    repeatIndex?: number,
     traces: StageExecutionResult["traces"] = [],
     outputsByStage: StageExecutionResult["outputsByStage"] = {},
     warnings: StageExecutionResult["warnings"] = [],
@@ -1243,11 +1284,13 @@ export async function executeWorkflowFile(
       traces: [
         ...traces,
         {
+          ...(repeatIndex !== undefined ? { repeatIndex } : {}),
           stageIdentifier: interruptedStageIdentifier,
           stageIndex,
           stageStatus: "executed",
           promptSnapshot: "",
           inputContextSnapshot: {
+            initialContext: input.initialContext,
             priorStageOutputs: [],
           },
           error: executionError,
@@ -1265,6 +1308,7 @@ export async function executeWorkflowFile(
         [interruptedStageIdentifier]: [],
       },
       failedStage: {
+        ...(repeatIndex !== undefined ? { repeatIndex } : {}),
         stageIdentifier: interruptedStageIdentifier,
         stageIndex,
         error: executionError,
@@ -1272,62 +1316,13 @@ export async function executeWorkflowFile(
     };
   };
 
-  if (input.abortSignal?.aborted) {
-    const firstStage = pipeline.stages[0];
-    const result = buildInterruptedResult(firstStage, 0);
-    result.stageMeta = buildStageMeta(result);
-    const endedAt = new Date();
-    const report = buildRunReport({
-      pipelinePath: input.pipelinePath,
-      pipelineName: pipeline.name,
-      model,
-      provider,
-      endpoint,
-      inputPath: effectiveInput?.path,
-      inputFormat: loadedInput?.format,
-      inputRecordCount: shouldUseStreamingPath
-        ? streamingInputRecordCount
-        : loadedInput?.records.length,
-      outputJsonlPath,
-      repeatCount,
-      resumeFrom: shouldUseStreamingPath ? effectiveInput?.offset : undefined,
-      completedRepeats: shouldUseStreamingPath ? undefined : 0,
-      processedCount: shouldUseStreamingPath ? 0 : undefined,
-      remainingCount:
-        shouldUseStreamingPath && effectiveInput?.limit !== undefined
-          ? effectiveInput.limit
-          : undefined,
-      startedAt,
-      endedAt,
-      result,
-    });
-    const reportJson = stringifyJson(report);
-    if (writeArtifacts) {
-      await ensureParentDir(reportPath);
-      await Deno.writeTextFile(reportPath, reportJson);
-    }
-    return {
-      ok: true,
-      report,
-      reportJson,
-      reportPath,
-      outputJsonlPath,
-      result,
-      warnings: result.warnings,
-      durationMs: endedAt.getTime() - startedAt.getTime(),
-      pipelineName: pipeline.name,
-      resolvedWorkflowPath,
-      model,
-      provider,
-      endpoint,
-      finalStageKey: stageIdentifier(
-        pipeline.stages[pipeline.stages.length - 1],
-        pipeline.stages.length - 1,
-      ),
-    };
-  }
-
-  const result = shouldUseStreamingPath
+  const result = input.abortSignal?.aborted
+    ? buildInterruptedResult(
+      pipeline.stages[0],
+      0,
+      repeatCount > 1 ? 1 : undefined,
+    )
+    : shouldUseStreamingPath
     ? await runStreamingRecordTransform({
       pipeline,
       stage: pipeline.stages[0],
@@ -1339,29 +1334,13 @@ export async function executeWorkflowFile(
         ...modelConfig,
         model: pipeline.stages[0].model?.trim() || modelConfig.model,
       },
+      initialContext: input.initialContext,
       initialLlmRunsByStage: checkpoint?.llmRunsByStage,
-      completionOptions: {
-        max_tokens: input.overrides.completionOptions?.max_tokens ??
-          pipeline.maxTokens,
-        temperature: input.overrides.completionOptions?.temperature ??
-          pipeline.temperature,
-        num_ctx: input.overrides.completionOptions?.num_ctx ??
-          pipeline.numCtx,
-        top_p: input.overrides.completionOptions?.top_p ??
-          pipeline.topP,
-        top_k: input.overrides.completionOptions?.top_k ??
-          pipeline.topK,
-        min_p: input.overrides.completionOptions?.min_p ??
-          pipeline.minP,
-        reasoning_mode: pipeline.reasoningMode ?? "off",
-        reasoning_effort: pipeline.reasoningEffort,
-      },
+      completionOptions,
       reporter: input.reporter,
       outputJsonlPath,
       appendOutput: Boolean(input.overrides.resumePath),
-      checkpointPath: input.overrides.checkpointEvery
-        ? checkpointPath
-        : undefined,
+      checkpointPath: wantsResumeOrCheckpoint ? checkpointPath : undefined,
       checkpointEvery: input.overrides.checkpointEvery,
       checkpointBaseOffset: effectiveInput?.offset ?? 0,
       pipelinePath: input.pipelinePath,
@@ -1372,14 +1351,12 @@ export async function executeWorkflowFile(
       abortSignal: input.abortSignal,
     })
     : await (async () => {
-      if (input.abortSignal?.aborted) {
-        return buildInterruptedResult(pipeline.stages[0], 0);
-      }
       if (repeatCount <= 1) {
         return await buildEngine().executeStages(
           pipeline.stages,
           input.initialContext,
-          input.pipelineInputRecordsOverride ?? loadedInput?.records,
+          effectiveInputRecords,
+          input.abortSignal,
         );
       }
 
@@ -1395,6 +1372,7 @@ export async function executeWorkflowFile(
           return buildInterruptedResult(
             pipeline.stages[0],
             0,
+            repeatIndex + 1,
             aggregatedTraces,
             aggregatedOutputsByStage,
             aggregatedWarnings,
@@ -1409,7 +1387,8 @@ export async function executeWorkflowFile(
         const iterationResult = await iterationEngine.executeStages(
           pipeline.stages,
           input.initialContext,
-          input.pipelineInputRecordsOverride ?? loadedInput?.records,
+          effectiveInputRecords,
+          input.abortSignal,
         );
 
         aggregatedTraces.push(
@@ -1497,14 +1476,26 @@ export async function executeWorkflowFile(
   if (result.ok && !shouldUseStreamingPath && writeArtifacts) {
     const finalOutput = result.outputsByStage[lastStageKey];
     if (repeatCount > 1 && Array.isArray(finalOutput)) {
-      await Deno.writeTextFile(outputJsonlPath, "");
-      for (const repeatOutput of finalOutput) {
-        await writeOutputJsonl(outputJsonlPath, repeatOutput);
-      }
+      const lines = finalOutput
+        .map((repeatOutput) => toJsonl(repeatOutput))
+        .filter((chunk) => chunk.length > 0);
+      await Deno.writeTextFile(
+        outputJsonlPath,
+        lines.length > 0 ? `${lines.join("\n")}\n` : "",
+      );
     } else {
-      await Deno.writeTextFile(outputJsonlPath, `${toJsonl(finalOutput)}\n`);
+      const serialized = toJsonl(finalOutput);
+      await Deno.writeTextFile(
+        outputJsonlPath,
+        serialized.length > 0 ? `${serialized}\n` : "",
+      );
     }
   }
+
+  const streamedProcessedCount = shouldUseStreamingPath
+    ? (result as StageExecutionResult & { processedCount?: number })
+      .processedCount
+    : undefined;
 
   const report = buildRunReport({
     pipelinePath: input.pipelinePath,
@@ -1514,9 +1505,7 @@ export async function executeWorkflowFile(
     endpoint,
     inputPath: effectiveInput?.path,
     inputFormat: loadedInput?.format,
-    inputRecordCount: shouldUseStreamingPath
-      ? streamingInputRecordCount
-      : loadedInput?.records.length,
+    inputRecordCount: inputRecordCountForReport,
     outputJsonlPath,
     repeatCount,
     resumeFrom: shouldUseStreamingPath ? effectiveInput?.offset : undefined,
@@ -1528,16 +1517,13 @@ export async function executeWorkflowFile(
       ? result.failedStage.repeatIndex - 1
       : 0,
     processedCount: shouldUseStreamingPath
-      ? (result as StageExecutionResult & { processedCount?: number })
-        .processedCount
-      : loadedInput?.records.length,
+      ? streamedProcessedCount
+      : effectiveInputRecords?.length,
     remainingCount:
-      shouldUseStreamingPath && effectiveInput?.limit !== undefined
+      shouldUseStreamingPath && streamingInputRecordCount !== undefined
         ? Math.max(
           0,
-          effectiveInput.limit -
-            ((result as StageExecutionResult & { processedCount?: number })
-              .processedCount ?? 0),
+          streamingInputRecordCount - (streamedProcessedCount ?? 0),
         )
         : undefined,
     startedAt,

@@ -37,14 +37,14 @@ export class TextBindings extends LuaBindings {
   @LuaBinding()
   static split(value: unknown, separator?: unknown) {
     return String(value ?? "").split(
-      separator === undefined ? /\s+/ : String(separator),
+      separator == null ? /\s+/ : String(separator),
     );
   }
 
   @LuaBinding()
   static join(list: unknown, separator?: unknown) {
     return coerceList(list, "Text.join").map((item) => String(item)).join(
-      separator === undefined ? "" : String(separator),
+      separator == null ? "" : String(separator),
     );
   }
 
@@ -65,10 +65,13 @@ export class TextBindings extends LuaBindings {
 
   @LuaBinding()
   static truncate(value: unknown, maxLen: unknown, suffix?: unknown) {
+    if (typeof maxLen !== "number") {
+      throw new Error("Text.truncate requires numeric maxLen >= 0");
+    }
     return truncateText(
       value,
-      typeof maxLen === "number" ? maxLen : Number(maxLen),
-      suffix === undefined ? "..." : String(suffix),
+      maxLen,
+      suffix == null ? "..." : String(suffix),
     );
   }
 }

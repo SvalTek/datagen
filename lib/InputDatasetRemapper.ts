@@ -34,7 +34,8 @@ function mapPrefixedRole(
     mappings.push({ sourcePrefix: prefixes.system, outputRole: "system" });
   }
 
-  return mappings;
+  // Match longest prefix first so shorter prefixes cannot shadow longer ones.
+  return mappings.sort((a, b) => b.sourcePrefix.length - a.sourcePrefix.length);
 }
 
 function remapPrefixedStringArrayRecord(
@@ -172,7 +173,10 @@ function remapAlpacaRecord(
   );
 
   const inputValue = recordObject[inputField];
-  if (inputValue !== undefined && typeof inputValue !== "string") {
+  if (
+    inputValue !== undefined && inputValue !== null &&
+    typeof inputValue !== "string"
+  ) {
     throw formatRecordError(
       recordIndex,
       `field '${inputField}' must be a string`,
@@ -204,17 +208,23 @@ function remapAlpacaRecord(
   }
 }
 
+export function remapInputRecord(
+  record: unknown,
+  remap: InputRemap,
+  recordIndex: number,
+): unknown {
+  if (remap.kind === "prefixed_string_array") {
+    return remapPrefixedStringArrayRecord(record, remap, recordIndex);
+  }
+
+  return remapAlpacaRecord(record, remap, recordIndex);
+}
+
 export function remapInputDataset(
   records: unknown[],
   remap: InputRemap,
 ): unknown[] {
-  return records.map((record, index) => {
-    const recordIndex = index + 1;
-
-    if (remap.kind === "prefixed_string_array") {
-      return remapPrefixedStringArrayRecord(record, remap, recordIndex);
-    }
-
-    return remapAlpacaRecord(record, remap, recordIndex);
-  });
+  return records.map((record, index) =>
+    remapInputRecord(record, remap, index + 1)
+  );
 }

@@ -675,4 +675,33 @@ Deno.test("StageValidator reports missing refs and invalid comparison target typ
   );
   assertEquals(mustChangeInvalidType.success, false);
   assertEquals(mustChangeInvalidType.issues[0].kind, "invalid_target_type");
+
+  // Prototype property names on refs do not resolve to Object.prototype
+  const protoRef = validateStageValue(
+    { content: "Hello" },
+    {
+      rules: [{
+        path: "content",
+        kind: "must_change_from_ref",
+        ref: "toString",
+      }],
+    },
+    { refs: {} },
+  );
+  assertEquals(protoRef.success, false);
+  assertEquals(protoRef.issues[0].kind, "ref_missing");
+
+  // Missing rule.when.path skips rule as inapplicable instead of failing
+  const optionalWhen = validateStageValue(
+    { content: "Hello" },
+    {
+      rules: [{
+        path: "content",
+        when: { path: "optionalFlag", equals: true },
+        kind: "contains",
+        value: "NEVER",
+      }],
+    },
+  );
+  assertEquals(optionalWhen.success, true);
 });

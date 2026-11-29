@@ -1,12 +1,12 @@
 import { LuaBinder, LuaBinding, LuaBindings } from "LuaBridge";
-import { requireType, toErrorMessage } from "./internal/values.ts";
+import { isLuaTruthy, requireType, toErrorMessage } from "./internal/values.ts";
 import { getValueAtPath } from "../lib/ObjectPath.ts";
 
 @LuaBinder({ namespace: "Check", readonly: true })
 export class CheckBindings extends LuaBindings {
   @LuaBinding()
   static assert(condition: unknown, message: unknown) {
-    if (!condition) {
+    if (!isLuaTruthy(condition)) {
       throw new Error(
         typeof message === "string" && message.trim()
           ? message

@@ -61,7 +61,7 @@ deno task start -- ./examples/example.pipeline.yaml
 From repo root:
 
 ```bash
-deno install -g -n datagen -A main.ts --config ./deno.jsonc
+deno install -g -n datagen --config ./deno.jsonc -A main.ts
 ```
 
 Then use it anywhere:
@@ -73,7 +73,7 @@ datagen your-workflow.pipeline.yaml
 ### Option 3: Install global CLI directly from GitHub
 
 ```bash
-deno install -g -n datagen -A https://raw.githubusercontent.com/SvalTek/datagen/main/main.ts
+deno install -g -n datagen --config https://raw.githubusercontent.com/SvalTek/datagen/main/deno.jsonc -A https://raw.githubusercontent.com/SvalTek/datagen/main/main.ts
 ```
 
 Then run:

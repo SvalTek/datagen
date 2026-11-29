@@ -1,5 +1,5 @@
 import LuaBridge from "LuaBridge";
-import { isAbsolute, relative } from "@std/path";
+import { dirname, isAbsolute, join, relative } from "@std/path";
 import type { StageInput } from "../structures/TaskSchema.ts";
 import { createBindings } from "../lbindings/mod.ts";
 import {
@@ -30,26 +30,37 @@ const LUA_RUNTIME_DEFAULTS = {
   traceAllocations: false,
 } as const;
 
-function resolveRelativePath(
-  baseFilePath: string,
-  relativePath: string,
-): string {
-  const baseDir = baseFilePath.replace(/[\\/][^\\/]+$/, "");
-  return `${baseDir}/${relativePath}`;
-}
+const LUA_HARDEN_SANDBOX_SCRIPT = `
+debug = nil
+io = nil
+dofile = nil
+loadfile = nil
+if type(package) == "table" then
+  package.loadlib = nil
+end
+if type(os) == "table" then
+  os.execute = nil
+  os.exit = nil
+end
+`;
 
 async function resolveWorkflowLocalFile(
   workflowPath: string,
   requestedPath: string,
 ): Promise<string> {
-  const baseDir = workflowPath.replace(/[\\/][^\\/]+$/, "");
-  const resolvedBaseDir = await Deno.realPath(baseDir || ".");
+  const baseDir = dirname(workflowPath);
+  const resolvedBaseDir = await Deno.realPath(baseDir);
   const joinedPath = isAbsolute(requestedPath)
     ? requestedPath
-    : resolveRelativePath(workflowPath, requestedPath);
+    : join(baseDir, requestedPath);
   const resolvedPath = await Deno.realPath(joinedPath);
   const relativePath = relative(resolvedBaseDir, resolvedPath);
-  if (relativePath.startsWith("..") || isAbsolute(relativePath)) {
+  if (
+    relativePath === ".." ||
+    relativePath.startsWith("../") ||
+    relativePath.startsWith("..\\") ||
+    isAbsolute(relativePath)
+  ) {
     throw new Error(
       `Lua script file '${requestedPath}' must stay within workflow directory '${resolvedBaseDir}'`,
     );
@@ -110,6 +121,9 @@ export async function executeLuaStage(
     ...(input.stage.lua?.runtime ?? {}),
   };
 
+  // Isolate host state from in-place Lua table/proxy mutations.
+  const isolatedContext = structuredClone(input.context);
+
   let bridge: LuaBridge | undefined;
   try {
     bridge = new LuaBridge({}, {
@@ -120,7 +134,7 @@ export async function executeLuaStage(
       traceAllocations: runtime.traceAllocations,
       bindings: createBindings(
         {
-          context: input.context,
+          context: isolatedContext,
           stageIdentifier: input.stageIdentifier,
           stageIndex: input.stageIndex,
           workflowPath: input.workflowPath,
@@ -129,10 +143,12 @@ export async function executeLuaStage(
         },
         diagnostics,
         input.llmRequest,
+        input.abortSignal,
       ),
     });
     await bridge.init();
-    const output = await bridge.execute(scriptText, input.context);
+    await bridge.execute(LUA_HARDEN_SANDBOX_SCRIPT);
+    const output = await bridge.execute(scriptText, isolatedContext);
 
     const serializableIssue = validateSerializable(output);
     if (serializableIssue) {
@@ -197,6 +213,10 @@ export async function executeLuaStage(
       resolvedFilePath,
     };
   } finally {
-    bridge?.close();
+    try {
+      bridge?.close();
+    } catch {
+      // Ignore bridge teardown errors so execution results are preserved.
+    }
   }
 }

@@ -218,7 +218,7 @@ stages:
     } finally {
       await server.shutdown();
       await Deno.remove(directory, { recursive: true });
-      setAllowModelRequests(false);
+      setAllowModelRequests(true);
     }
   });
 }

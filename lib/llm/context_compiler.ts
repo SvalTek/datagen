@@ -54,6 +54,10 @@ const DEFAULT_USER_TEMPLATE = `{% if stageContext %}
 {% endif %}
 {{ inputBlock }}`;
 
+function wrapInput(inputText: string): string {
+  return `<input>\n${inputText}\n</input>`;
+}
+
 function wrapTargetTurn(inputText: string): string {
   return `<target_turn>\n${inputText}\n</target_turn>`;
 }
@@ -99,9 +103,9 @@ export function applyPriorTurns(
   messages: ModelMessage[],
   limit: number | undefined,
 ): ModelMessage[] {
-  // `slice(-0)` is `slice(0)`, so an explicit zero needs its own branch.
+  // `slice(-0)` is `slice(0)`, and negative limits would slice from the front.
   if (limit === undefined) return messages;
-  if (limit === 0) return [];
+  if (limit <= 0) return [];
   return messages.slice(-limit);
 }
 
@@ -125,12 +129,15 @@ function formatExampleValue(value: string | string[]): string {
 }
 
 function dedent(text: string): string {
-  const lines = text.split("\n");
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
   const indents = lines
     .filter((line) => line.trim().length > 0)
     .map((line) => line.length - line.trimStart().length);
   const pad = indents.length > 0 ? Math.min(...indents) : 0;
-  return pad === 0 ? text : lines.map((line) => line.slice(pad)).join("\n");
+  return pad === 0
+    ? normalized
+    : lines.map((line) => line.slice(pad)).join("\n");
 }
 
 /**
@@ -147,15 +154,18 @@ function selectExamples(
   stage: StageInput,
   callOffset: number,
 ): NonNullable<StageInput["examples"]> {
+  if (examples.length === 0) return [];
   const count = Math.min(
     stage.exampleCount ?? examples.length,
     examples.length,
   );
-  if (!stage.randomExamples || count >= examples.length) {
+  if (count <= 0) return [];
+  if (!stage.randomExamples) {
     return examples.slice(0, count);
   }
   const pool = shuffle(examples, stage.exampleSeed);
-  const start = (callOffset * count) % pool.length;
+  const start = ((callOffset * count) % pool.length + pool.length) %
+    pool.length;
   return Array.from(
     { length: count },
     (_, i) => pool[(start + i) % pool.length],
@@ -171,10 +181,10 @@ export function prepareStageExamples(stage: StageInput): StageInput {
 
 function shuffle<T>(items: T[], seed: number | undefined): T[] {
   const out = [...items];
-  let state = seed ?? Math.floor(Math.random() * 2 ** 31);
+  let state = (seed ?? Math.floor(Math.random() * 2 ** 31)) & 0x7fffffff;
   for (let i = out.length - 1; i > 0; i--) {
-    state = (state * 1103515245 + 12345) & 0x7fffffff;
-    const j = state % (i + 1);
+    state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+    const j = (state >>> 16) % (i + 1);
     [out[i], out[j]] = [out[j], out[i]];
   }
   return out;
@@ -186,8 +196,8 @@ export function formatTaskExamples(
   return examples.map((example, index) =>
     [
       `<example id="ex-${index + 1}">`,
-      `<input>\n${formatExampleValue(example.input)}</input>`,
-      `<output>\n${formatExampleValue(example.output)}</output>`,
+      `<input>\n${formatExampleValue(example.input)}\n</input>`,
+      `<output>\n${formatExampleValue(example.output)}\n</output>`,
       `</example>`,
     ].join("\n")
   ).join("\n");
@@ -205,12 +215,12 @@ async function renderRules(
   exclude: string[];
   text: string;
 }> {
-  const include = await Promise.all(
+  const include = (await Promise.all(
     (stage.rules?.include ?? []).map((rule) => renderStageField(rule, context)),
-  );
-  const exclude = await Promise.all(
+  )).map((rule) => rule.trim()).filter((rule) => rule.length > 0);
+  const exclude = (await Promise.all(
     (stage.rules?.exclude ?? []).map((rule) => renderStageField(rule, context)),
-  );
+  )).map((rule) => rule.trim()).filter((rule) => rule.length > 0);
   const sections: string[] = [];
   if (include.length > 0) {
     sections.push(`Rules (include):\n${toBulletList(include)}`);
@@ -230,14 +240,18 @@ export async function compileLlmContext(
   input: CompileLlmContextInput,
 ): Promise<CompiledLlmContext> {
   const stageSystem = input.stage.system?.trim()
-    ? await renderStageField(input.stage.system.trim(), input.templateContext)
+    ? (await renderStageField(input.stage.system.trim(), input.templateContext))
+      .trim()
     : "";
-  const stageInstructions = await renderStageField(
+  const stageInstructions = (await renderStageField(
     input.stage.instructions.trim(),
     input.templateContext,
-  );
+  )).trim();
   const stageContext = input.stage.context?.trim()
-    ? await renderStageField(input.stage.context.trim(), input.templateContext)
+    ? (await renderStageField(
+      input.stage.context.trim(),
+      input.templateContext,
+    )).trim()
     : "";
   const examples = selectExamples(
     input.stage.examples ?? [],
@@ -289,9 +303,11 @@ export async function compileLlmContext(
     input.stage.promptTemplates?.instructions ?? DEFAULT_INSTRUCTIONS_TEMPLATE,
     templateValues,
   );
-  const inputBlock = input.targetTurn
+  const inputBlock = input.inputText.trim().length === 0
+    ? ""
+    : input.targetTurn
     ? wrapTargetTurn(input.inputText)
-    : input.inputText;
+    : wrapInput(input.inputText);
   const prompt = (await renderNunjucksTemplate(
     input.stage.promptTemplates?.user ?? DEFAULT_USER_TEMPLATE,
     { ...templateValues, inputBlock },

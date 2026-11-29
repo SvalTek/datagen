@@ -9,6 +9,7 @@ import { executeLuaStage } from "../lib/LuaStageRuntime.ts";
 import type { ExecuteLuaStageInput } from "../lbindings/types.ts";
 import { PromptBindings } from "../lbindings/prompt.ts";
 import { LlmBindings } from "../lbindings/llm.ts";
+import { toCompletionSettings } from "../lbindings/internal/llm.ts";
 
 function input(
   code: string,
@@ -186,4 +187,171 @@ Deno.test("Lua binder namespaces reject helper replacement", async () => {
   );
   assert(!result.ok);
   assertStringIncludes(result.message, "Cannot modify read-only table");
+});
+
+Deno.test("Lua list/check/text/prompt helpers handle empty {}, Lua truthiness, nil args, prototype keys, and UTF-8 regex index", async () => {
+  const result = await executeLuaStage(input(`
+    Check.assert(0, "zero is truthy in Lua")
+    Check.assert("", "empty string is truthy in Lua")
+    local emptyArr = Check.requireType({}, "array")
+    local mappedEmpty = List.map({}, function(x) return x end)
+    local flatEmpty = List.flatMap({1, 2}, function() return {} end)
+    local filteredTruthy = List.filter({0, "", false, 1}, function(v) return v end)
+    local grouped = List.groupBy({ { k = "toString", v = 1 } }, "k")
+    local counted = List.countBy({ { k = "toString" } }, "k")
+    local uniq = List.unique({ { a = 1, b = 2 }, { b = 2, a = 1 } })
+    local splitNil = Text.split("a b", nil)
+    local joinNil = Text.join({"a", "b"}, nil)
+    local truncNil = Text.truncate("hello world", 5, nil)
+    local fenceNil = Prompt.codeFence("hi", nil)
+    local utf8Match = Regex.match("😀abc", "abc")
+    return {
+      emptyArr = emptyArr,
+      mappedEmpty = mappedEmpty,
+      flatEmpty = flatEmpty,
+      filteredTruthy = filteredTruthy,
+      grouped = grouped,
+      counted = counted,
+      uniqCount = #uniq,
+      splitNil = splitNil,
+      joinNil = joinNil,
+      truncNil = truncNil,
+      fenceNil = fenceNil,
+      utf8Index = utf8Match.index,
+      hasProtoProp = Object.has({}, "toString"),
+      sandboxHardened = {
+        debugNil = debug == nil,
+        ioNil = io == nil,
+        osExecuteNil = os.execute == nil,
+      },
+    }
+  `));
+  assert(result.ok, result.ok ? "" : result.message);
+  assertEquals(result.output, {
+    emptyArr: [],
+    mappedEmpty: [],
+    flatEmpty: [],
+    filteredTruthy: [0, "", 1],
+    grouped: { toString: [{ k: "toString", v: 1 }] },
+    counted: { toString: 1 },
+    uniqCount: 1,
+    splitNil: ["a", "b"],
+    joinNil: "ab",
+    truncNil: "he...",
+    fenceNil: "```\nhi\n```",
+    utf8Index: 5,
+    hasProtoProp: false,
+    sandboxHardened: {
+      debugNil: true,
+      ioNil: true,
+      osExecuteNil: true,
+    },
+  });
+});
+
+Deno.test("Lua host context is isolated from in-place Lua mutations", async () => {
+  const outputsByStage = { prev: { score: 10 } };
+  const result = await executeLuaStage(input(
+    `
+    local o = Stage.outputs()
+    o.prev.score = 999
+    o.injected = true
+    return o.prev.score
+  `,
+    {
+      context: {
+        stageIdentifier: "test",
+        stageIndex: 0,
+        outputsByStage,
+        stageInput: outputsByStage.prev,
+      },
+    },
+  ));
+  assert(result.ok);
+  assertEquals(result.output, 999);
+  assertEquals(outputsByStage, { prev: { score: 10 } });
+});
+
+Deno.test("toCompletionSettings omits undefined keys and LLM.withRetry stops on 401 and keeps exampleOffset stable", async () => {
+  assertEquals(toCompletionSettings({}), undefined);
+  assertEquals(toCompletionSettings({ temperature: 0.2 }), {
+    temperature: 0.2,
+  });
+
+  const offsets: Array<number | undefined> = [];
+  let attempts = 0;
+  const retrySameOffset = await executeLuaStage(input(
+    `return LLM.withRetry("hi", {}, { maxAttempts = 2 }):await()`,
+    {
+      llmRequest: (_prompt, _opts, meta) => {
+        offsets.push(meta?.exampleOffset);
+        attempts++;
+        if (attempts === 1) {
+          return Promise.reject(new Error("transient glitch"));
+        }
+        return Promise.resolve({ output: "ok", commit() {} });
+      },
+    },
+  ));
+  assert(retrySameOffset.ok);
+  assertEquals(offsets, [0, 0]);
+
+  let authCalls = 0;
+  const authFail = await executeLuaStage(input(
+    `return LLM.withRetry("hi", {}, { maxAttempts = 3 }):await()`,
+    {
+      llmRequest: () => {
+        authCalls++;
+        return Promise.reject(
+          Object.assign(new Error("Incorrect API key"), { statusCode: 401 }),
+        );
+      },
+    },
+  ));
+  assert(!authFail.ok);
+  assertEquals(authCalls, 1);
+});
+
+Deno.test({
+  name:
+    "LuaStageRuntime resolves ..-prefixed local scripts and blocks parent traversal",
+  permissions: { read: true, write: true },
+  async fn() {
+    const dir = await Deno.makeTempDir({ prefix: "datagen-lua-dir-" });
+    const outsideFile = await Deno.makeTempFile({ suffix: ".lua" });
+    try {
+      const workflowFile = `${dir}/pipe.yaml`;
+      const helperFile = `${dir}/..helper.lua`;
+      await Deno.writeTextFile(workflowFile, "stages: []");
+      await Deno.writeTextFile(helperFile, "return { ok = true }");
+      await Deno.writeTextFile(outsideFile, "return { escaped = true }");
+
+      const okRes = await executeLuaStage({
+        ...input(""),
+        workflowPath: workflowFile,
+        stage: {
+          mode: "lua",
+          instructions: "File test",
+          lua: { source: "file", filePath: "..helper.lua" },
+        },
+      });
+      assert(okRes.ok);
+      assertEquals(okRes.output, { ok: true });
+
+      const blockedRes = await executeLuaStage({
+        ...input(""),
+        workflowPath: workflowFile,
+        stage: {
+          mode: "lua",
+          instructions: "Traversal test",
+          lua: { source: "file", filePath: outsideFile },
+        },
+      });
+      assert(!blockedRes.ok);
+      assertEquals(blockedRes.errorKind, "lua_script_load_failed");
+    } finally {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+      await Deno.remove(outsideFile).catch(() => {});
+    }
+  },
 });

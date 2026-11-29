@@ -54,8 +54,8 @@ Deno.test("rewriteConversationRecord limits history to the most recent priorTurn
     },
   };
 
-  await rewriteConversationRecord(
-    {
+  await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "turn 0" },
         { from: "human", value: "turn 1" },
@@ -65,8 +65,8 @@ Deno.test("rewriteConversationRecord limits history to the most recent priorTurn
       ],
     },
     stage,
-    makeSessionFactory(["rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["rewritten"], seenPayloads),
+  });
 
   // The two turns adjacent to the target survive; the earlier ones are
   // dropped, because the head of a conversation carries the least relevance
@@ -93,16 +93,16 @@ Deno.test("rewriteConversationRecord priorTurns zero sends no conversation histo
     },
   };
 
-  await rewriteConversationRecord(
-    {
+  await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "turn 0" },
         { from: "gpt", value: "the answer" },
       ],
     },
     stage,
-    makeSessionFactory(["rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["rewritten"], seenPayloads),
+  });
 
   // Only the system message and the final target-turn prompt remain.
   assertEquals(seenPayloads[0].messages.map((message) => message.role), [
@@ -126,8 +126,8 @@ Deno.test("rewriteConversationRecord stage priorTurns applies when transform omi
     },
   };
 
-  await rewriteConversationRecord(
-    {
+  await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "turn 0" },
         { from: "human", value: "turn 1" },
@@ -135,8 +135,8 @@ Deno.test("rewriteConversationRecord stage priorTurns applies when transform omi
       ],
     },
     stage,
-    makeSessionFactory(["rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["rewritten"], seenPayloads),
+  });
 
   assertEquals(
     seenPayloads[0].messages.slice(1, -1).map((message) => message.content),
@@ -160,8 +160,8 @@ Deno.test("rewriteConversationRecord transform priorTurns overrides the stage va
     },
   };
 
-  await rewriteConversationRecord(
-    {
+  await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "turn 0" },
         { from: "human", value: "turn 1" },
@@ -169,8 +169,8 @@ Deno.test("rewriteConversationRecord transform priorTurns overrides the stage va
       ],
     },
     stage,
-    makeSessionFactory(["rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["rewritten"], seenPayloads),
+  });
 
   assertEquals(
     seenPayloads[0].messages.slice(1, -1).map((message) => message.content),
@@ -193,16 +193,16 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["Hello there, rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["Hello there, rewritten"], seenPayloads),
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(seenPayloads[0].messages.map((message) => message.role), [
@@ -271,16 +271,16 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["Hello there, rewritten"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["Hello there, rewritten"], seenPayloads),
+  });
 
   assertEquals(result.warnings, []);
   const systemMessage = seenPayloads[0].messages[0].content;
@@ -327,8 +327,8 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
   );
   assertStringIncludes(finalPrompt, "Rules (exclude):\n- Do not add emojis");
   assertStringIncludes(finalPrompt, '<example id="ex-1">');
-  assertStringIncludes(finalPrompt, "<input>\nHello</input>");
-  assertStringIncludes(finalPrompt, "<output>\nHello, rewritten</output>");
+  assertStringIncludes(finalPrompt, "<input>\nHello\n</input>");
+  assertStringIncludes(finalPrompt, "<output>\nHello, rewritten\n</output>");
   assertStringIncludes(
     finalPrompt,
     "<instructions>\nRewrite the assistant turn.\n</instructions>",
@@ -357,8 +357,8 @@ Deno.test("rewriteConversationRecord rewrites only target turns and uses prior r
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       id: 1,
       conversations: [
         { from: "human", value: "Hi" },
@@ -368,14 +368,14 @@ Deno.test("rewriteConversationRecord rewrites only target turns and uses prior r
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       [
         "<reasoning>First</reasoning>\nHello there",
         "<reasoning>Second</reasoning>\nMore details",
       ],
       seenPayloads,
     ),
-  );
+  });
 
   assertEquals(result.warnings, []);
   assertEquals((result.record as any).conversations[0].value, "Hi");
@@ -428,8 +428,8 @@ Deno.test("rewriteConversationRecord traces raw outputs against matching multi-t
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "User 1" },
         { from: "gpt", value: "Assistant 1 original" },
@@ -440,7 +440,7 @@ Deno.test("rewriteConversationRecord traces raw outputs against matching multi-t
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       [
         "Assistant 1 rewritten",
         "Assistant 2 rewritten",
@@ -448,7 +448,7 @@ Deno.test("rewriteConversationRecord traces raw outputs against matching multi-t
       ],
       seenPayloads,
     ),
-  );
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(result.traces.map((trace) => trace.turnIndex), [1, 3, 5]);
@@ -498,8 +498,8 @@ return turn
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello" },
@@ -511,11 +511,11 @@ return turn
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       ["<reasoning>Short</reasoning>\nHello"],
       seenPayloads,
     ),
-  );
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(seenPayloads.length, 1);
@@ -566,22 +566,20 @@ return turn
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello" },
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       ["<reasoning>Short</reasoning>\nHello"],
       seenPayloads,
     ),
-    undefined,
-    undefined,
-    {},
-  );
+    pipelineRuntime: {},
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(seenPayloads.length, 1);
@@ -622,8 +620,8 @@ return turn
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hey" },
@@ -637,14 +635,14 @@ return turn
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       [
         "<reasoning>A</reasoning>\nHey",
         "<reasoning>B</reasoning>\nSome medium text",
       ],
       seenPayloads,
     ),
-  );
+  });
 
   assertEquals(seenPayloads.length, 2);
   assertEquals((result.record as any).conversations[1].length_class, "short");
@@ -673,16 +671,16 @@ Deno.test("rewriteConversationRecord keeps original turn when turnPreprocess ret
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([], []),
-  );
+    agentFactory: makeSessionFactory([], []),
+  });
 
   assertEquals((result.record as any).conversations[1].value, "Hello there");
   assertEquals(result.warnings.length, 1);
@@ -712,16 +710,16 @@ return turn
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["should-not-be-used"], seenPayloads),
-  );
+    agentFactory: makeSessionFactory(["should-not-be-used"], seenPayloads),
+  });
 
   assertEquals(seenPayloads.length, 0);
   assertEquals(result.warnings, []);
@@ -780,18 +778,18 @@ return turn
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       'Hello there <think>I should stay careful.</think> "Fine."',
     ], []),
-  );
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(result.traces.length, 1);
@@ -815,16 +813,16 @@ Deno.test("rewriteConversationRecord keeps original turn and emits warning on em
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["   "], []),
-  );
+    agentFactory: makeSessionFactory(["   "], []),
+  });
 
   assertEquals((result.record as any).conversations[1].value, "Hello there");
   assertEquals(result.warnings.length, 1);
@@ -846,20 +844,20 @@ Deno.test("rewriteConversationRecord reasoning false overrides inherited think d
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       ["Hello there, rewritten"],
       seenPayloads,
       { think: true, reasoning_mode: "think" },
     ),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(seenPayloads[0].think, false);
@@ -881,20 +879,20 @@ Deno.test("rewriteConversationRecord uses openai reasoning payload when configur
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(
+    agentFactory: makeSessionFactory(
       ["Hello there, rewritten"],
       seenPayloads,
       { reasoning_mode: "openai" },
     ),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(seenPayloads[0].think, true);
@@ -922,16 +920,16 @@ Deno.test("rewriteConversationRecord keeps original turn when turn-level validat
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["Hello there"], []),
-  );
+    agentFactory: makeSessionFactory(["Hello there"], []),
+  });
 
   assertEquals((result.record as any).conversations[1].value, "Hello there");
   assertEquals(result.warnings.length, 1);
@@ -968,19 +966,19 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "Hello there",
       "<reasoning>ok</reasoning>\nHello there",
     ], seenPayloads),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(result.traces.length, 2);
@@ -1038,18 +1036,18 @@ Deno.test("rewriteConversationRecord strips one surrounding markdown fence block
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "```text\n<reasoning>Plan</reasoning> Hello there\n```",
     ], []),
-  );
+  });
 
   assertEquals(result.warnings, []);
   assertEquals(
@@ -1082,19 +1080,19 @@ Deno.test("rewriteConversationRecord keeps original turn after exhausted retries
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "Hello there",
       "Still wrong",
     ], []),
-  );
+  });
 
   assertEquals(result.warnings.length, 1);
   assertEquals(result.warnings[0].attempt, 2);
@@ -1128,8 +1126,8 @@ Deno.test("rewriteConversationRecord retries repeated assistant content against 
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Explain a hash map simply." },
         {
@@ -1141,12 +1139,12 @@ Deno.test("rewriteConversationRecord retries repeated assistant content against 
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "A hash map stores values by key for fast lookup.",
       "A hash map stores values by key for fast lookup.",
       "Use one when you need quick lookups, inserts, or updates by key, such as storing users by ID.",
     ], seenPayloads),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(result.traces.length, 3);
@@ -1185,16 +1183,16 @@ Deno.test("rewriteConversationRecord can reject copy-through against original ta
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory(["hello there"], []),
-  );
+    agentFactory: makeSessionFactory(["hello there"], []),
+  });
 
   assertEquals(result.warnings.length, 1);
   assertEquals(
@@ -1230,37 +1228,37 @@ Deno.test("rewriteConversationRecord accepts reasoning-prefix rewrites with must
     },
   };
 
-  const success = await rewriteConversationRecord(
-    {
+  const success = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "<reasoning>Plan</reasoning> Hello there",
     ], []),
-  );
+  });
   assertEquals(success.warnings.length, 0);
   assertEquals(
     (success.record as any).conversations[1].value,
     "<reasoning>Plan</reasoning> Hello there",
   );
 
-  const retry = await rewriteConversationRecord(
-    {
+  const retry = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Hi" },
         { from: "gpt", value: "Hello there" },
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "Hello there",
       "<reasoning>Plan</reasoning> Hello there",
     ], seenPayloads),
-  );
+  });
   assertEquals(retry.warnings.length, 0);
   assertEquals(retry.traces[0].failureKind, "validator_mismatch");
   assertStringIncludes(
@@ -1308,8 +1306,8 @@ Deno.test("rewriteConversationRecord scoped similarity ignores repeated reasonin
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         { from: "human", value: "Explain a hash map simply." },
         {
@@ -1321,12 +1319,12 @@ Deno.test("rewriteConversationRecord scoped similarity ignores repeated reasonin
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "<reasoning>Same chain</reasoning> A hash map stores values by key for fast lookup.",
       "<reasoning>Same chain</reasoning> A hash map stores values by key for fast lookup.",
       "<reasoning>Same chain</reasoning> Use one when you need quick lookups, inserts, or updates by key, such as storing users by ID.",
     ], seenPayloads),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(result.traces.length, 3);
@@ -1384,8 +1382,8 @@ Deno.test("rewriteConversationRecord rejects wrong-topic rewrites that drift awa
     },
   };
 
-  const result = await rewriteConversationRecord(
-    {
+  const result = await rewriteConversationRecord({
+    record: {
       conversations: [
         {
           from: "user",
@@ -1410,12 +1408,12 @@ Deno.test("rewriteConversationRecord rejects wrong-topic rewrites that drift awa
       ],
     },
     stage,
-    makeSessionFactory([
+    agentFactory: makeSessionFactory([
       "<think>Weigh both ethical sides carefully.</think> It is a complex ethical question with arguments about fairness and merit.",
       "<think>Stay balanced.</think> It is a complex ethical question with arguments about fairness and merit.",
       "<think>Keep it playful.</think> Pineapple on pizza is the chaos goblin of toppings, and whether it belongs depends on whether you like sweet crashing the cheese party.",
     ], seenPayloads),
-  );
+  });
 
   assertEquals(result.warnings.length, 0);
   assertEquals(result.traces.length, 3);
@@ -1433,4 +1431,137 @@ Deno.test("rewriteConversationRecord rejects wrong-topic rewrites that drift awa
     (result.record as any).conversations[3].value,
     "<think>Keep it playful.</think> Pineapple on pizza is the chaos goblin of toppings, and whether it belongs depends on whether you like sweet crashing the cheese party.",
   );
+});
+
+Deno.test("rewriteConversationRecord preserves multi-code-block assistant replies", async () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+    },
+  };
+
+  const multiBlock = [
+    "First example:",
+    "```ts",
+    "const a = 1;",
+    "```",
+    "Second example:",
+    "```ts",
+    "const b = 2;",
+    "```",
+  ].join("\n");
+
+  const result = await rewriteConversationRecord({
+    record: {
+      conversations: [
+        { from: "human", value: "Show two snippets" },
+        { from: "gpt", value: "Old reply" },
+      ],
+    },
+    stage,
+    agentFactory: makeSessionFactory([multiBlock], []),
+  });
+
+  assertEquals(result.warnings, []);
+  assertEquals((result.record as any).conversations[1].value, multiBlock);
+});
+
+Deno.test("rewriteConversationRecord ignores invalid turnPreprocess return shapes without mutating turns", async () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPreprocess: {
+        source: "inline",
+        code: `return { from = "gpt", value = 12345 }`,
+      },
+    },
+  };
+
+  const result = await rewriteConversationRecord({
+    record: {
+      conversations: [
+        { from: "human", value: "Hi" },
+        { from: "gpt", value: "Original turn" },
+      ],
+    },
+    stage,
+    agentFactory: makeSessionFactory(["Rewritten turn"], []),
+  });
+
+  assertEquals((result.record as any).conversations[1], {
+    from: "gpt",
+    value: "Original turn",
+  });
+  assertEquals(result.warnings.length, 1);
+  assertEquals(result.warnings[0].kind, "invalid_turn_shape");
+});
+
+Deno.test("rewriteConversationRecord accepts turn on validate onFailure=warn and threads stageIndex without clobbering content", async () => {
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    validate: {
+      onFailure: "warn",
+      rules: [{
+        name: "needs_tag",
+        path: "content",
+        kind: "contains",
+        value: "<tag>",
+      }],
+    },
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPostprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local turn = Object.clone(ctx.turn)
+turn.seen_stage_index = ctx.stage.index
+return turn
+`,
+      },
+    },
+  };
+
+  const result = await rewriteConversationRecord({
+    record: {
+      conversations: [
+        { from: "human", value: "Hi" },
+        {
+          from: "gpt",
+          value: "Old value",
+          content: "existing-unrelated-content",
+        },
+      ],
+    },
+    stage,
+    agentFactory: makeSessionFactory(["Rewritten without tag"], []),
+    stageIndex: 3,
+  });
+
+  assertEquals((result.record as any).conversations[1], {
+    from: "gpt",
+    value: "Rewritten without tag",
+    content: "existing-unrelated-content",
+    seen_stage_index: 3,
+  });
+  assertEquals(result.warnings.length, 1);
+  assertEquals(result.warnings[0].kind, "validator_mismatch.contains");
+  assertEquals(result.warnings[0].validatorName, "needs_tag");
 });

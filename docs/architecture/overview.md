@@ -14,7 +14,7 @@
                             ▼
 ┌─────────────┐     ┌────────────────┐     ┌──────────────────┐
 │  CliReporter│◀────│WorkflowRuntime │────▶│ StageValidator   │
-│  TxtProgress│     │  (orchestrator)│     │  (17 rule kinds) │
+│  TxtProgress│     │  (orchestrator)│     │  (18 rule kinds) │
 └─────────────┘     └────────────────┘     └──────────────────┘
                             │
                             ▼
@@ -35,9 +35,10 @@
 | Module                     | Depends On                                               | Purpose                                           |
 | -------------------------- | -------------------------------------------------------- | ------------------------------------------------- |
 | `main.ts`                  | WorkflowRuntime, PipelineLoader                          | CLI entry point, argument parsing                 |
-| `PipelineLoader.ts`        | TaskSchema, ObjectPath                                   | YAML loading with import resolution               |
+| `PipelineLoader.ts`        | TaskSchema                                               | YAML loading and Zod validation                   |
+| `RunUtils.ts`              | `@std/path`                                              | Shared CLI/runtime error formatting and paths     |
 | `TaskSchema.ts`            | zod                                                      | All Zod type definitions for pipeline YAML        |
-| `StageValidator.ts`        | TaskSchema, TextSimilarity                               | Cross-field validation rules                      |
+| `StageValidator.ts`        | TaskSchema, TextSimilarity                               | 18 output-value validation rule kinds             |
 | `WorkflowRuntime.ts`       | StageExecutionEngine, PipelineLoader, `llm/`             | Orchestration + checkpoint                        |
 | `StageExecutionEngine.ts`  | `llm/`, LuaStageRuntime, InputDatasetLoader, CliReporter | Stage lifecycle                                   |
 | `llm/context_compiler.ts`  | StageTemplate, TaskSchema                                | Semantic prompt and message compilation           |
@@ -58,15 +59,19 @@
 
 1. **YAML Pipeline Definition** → user writes `.yaml` with
    task/stage/model/dataset definitions
-2. **Validation** → `PipelineLoader` parses YAML, `TaskSchema` validates with
-   Zod, `StageValidator` runs 17 rule checks
+2. **Validation** → `PipelineLoader` parses YAML and `TaskSchema` validates with
+   Zod (checking stage-key uniqueness, mode/field coherence, and constraints);
+   `StageExecutionEngine` validates DAG dependencies and `StageValidator` runs
+   18 output-value rule kinds at runtime
 3. **Orchestration** → `WorkflowRuntime` loads pipeline and resolves checkpoints
 4. **DAG Resolution** → `StageExecutionEngine` resolves stage dependency graph
    (topological sort)
 5. **Stage Execution** → each stage is dispatched as `batch`, `iter`,
    `record_transform`, `workflow_delegate`, or `lua`
-6. **Prompt compilation** → model calls become an agent contract, workflow
-   instructions and demonstrations, structured turns, and a final current task
+6. **Prompt compilation** → model calls become an agent contract (`system`),
+   structured turns, and a final current task containing `<context>`,
+   `<examples>`, `<rules>`, `<instructions>`, retry feedback, and `<input>` or
+   `<target_turn>`
 7. **Checkpoint** → streaming record transforms serialize resumable record
    progress and LLM metadata
 8. **Output** → results written to output dataset, progress reported via
@@ -77,11 +82,11 @@
 Pipeline YAML undergoes multi-stage validation:
 
 1. **YAML parse** → structural errors
-2. **Zod schema** → type/field validation via `TaskSchema`
-3. **Stage validation** → 17 rule kinds including orphan stages, circular deps,
-   name conflicts
-4. **Runtime validation** → `ValidationScope` for field-level error context
-   during execution
+2. **Zod schema** → type/field validation and stage coherence via `TaskSchema`
+3. **DAG validation** → cycle and dependency validation via
+   `StageExecutionEngine`
+4. **Runtime validation** → `StageValidator` (18 rule kinds) and
+   `ValidationScope` for field-level checks during execution
 
 ## Key Design Decisions
 
@@ -92,9 +97,10 @@ Pipeline YAML undergoes multi-stage validation:
 - **Graphs are capability-driven:** no current Datagen workflow is forced into a
   Vibes Graph. A graph belongs in `lib/llm/graphs/` only when a concrete
   multi-agent flow requires one.
-- **History stays semantic:** examples are Agent instructions; source and
-  synthetic conversation context stays as role-bearing messages; generated
-  history is opt-in, sequential, scoped, trimmed, and private.
+- **History stays semantic:** examples render in the `<examples>` block of the
+  final user prompt; source and synthetic conversation context stays as
+  role-bearing messages; generated history is opt-in, sequential, scoped,
+  trimmed, and private.
 - **Prompt rendering:** `StageTemplate.ts` uses Nunjucks for workflow fields.
   `TextTemplate.ts` resolves `{name}` / `$N` placeholders asynchronously for
   `Prompt.render` and uses JavaScript `Proxy` for callable template objects.

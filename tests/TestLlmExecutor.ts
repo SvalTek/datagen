@@ -46,7 +46,7 @@ function metadata(request: LlmTextRequest, streamed = false): LlmRunMetadata {
     model: request.model.model,
     streamed,
     usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, requests: 1 },
-    toolMetadata: {},
+    ...(streamed ? {} : { toolMetadata: {} }),
     ...request.coordinates,
   };
 }
@@ -132,6 +132,7 @@ export class TestLlmExecutor implements LlmAgentExecutor {
         {
           cause: error,
           rawOutput: result.output,
+          metadata: result.metadata,
         },
       );
     }
@@ -154,6 +155,7 @@ export class TestLlmExecutor implements LlmAgentExecutor {
   ): Promise<LlmAgentExecutionResult<string>> {
     const result = await this.runTextForAgent(request);
     onToken(result.output);
-    return { ...result, metadata: { ...result.metadata, streamed: true } };
+    const { toolMetadata: _toolMetadata, ...restMetadata } = result.metadata;
+    return { ...result, metadata: { ...restMetadata, streamed: true } };
   }
 }

@@ -26,22 +26,29 @@ the CLI entry point (`main.ts`) and the `StageExecutionEngine`, managing:
 ## Checkpoint System
 
 - Checkpointing is available for the streaming workflow shape: one
-  `record_transform` stage using `conversation_rewrite` over pipeline input.
+  `record_transform` stage using `conversation_rewrite` over pipeline input
+  without stage-level `when` gating. Passing `--resume` or `--checkpoint-every`
+  on a non-streaming workflow fails fast.
+- Checkpoints and JSONL reconciliations are written atomically (temp file +
+  rename).
 - The JSON checkpoint records the canonical workflow path, input and output
-  paths, stage identifier, next record offset, update time, and accumulated
+  paths, stage identifier, next record offset, update time, and validated
   `llmRunsByStage` metadata.
 - Resume validates the workflow, stage, input, and output identity, reconciles
-  the existing JSONL output to the checkpointed record count, then continues
-  from the saved input offset.
+  the existing JSONL output to the checkpointed record count, continues from the
+  saved input offset, and keeps writing checkpoints even without
+  `--checkpoint-every`.
 - The default checkpoint path is derived from the pipeline task name. Passing
   `--resume` uses the supplied checkpoint path.
+- `ExecuteWorkflowFileInput.pipeline` accepts an already loaded
+  `PipelineDocument` to avoid double YAML loading from `main.ts`.
+- Provider endpoint fallback isolates `DATAGEN_OPENAI_ENDPOINT` (`openai`) from
+  `DATAGEN_OLLAMA_ENDPOINT` / `OLLAMA_HOST` (`ollama`).
 - Checkpoints do not serialize completed general-DAG stages, intermediate stage
   outputs, or generated Vibes message history.
 
 ## Current Limits
 
-- **Code duplication:** `ensureParentDir()` and `resolveTaskName()` are
-  identical copies of functions in `main.ts`
 - Checkpoint format is not versioned — schema changes break restore across
   versions
 - JSONL reconciliation currently reads the complete output file into memory
@@ -52,5 +59,6 @@ the CLI entry point (`main.ts`) and the `StageExecutionEngine`, managing:
 
 - `StageExecutionEngine` for per-stage execution
 - `PipelineLoader` for YAML loading
+- `RunUtils` for shared error serialization, directory creation, and task naming
 - `VibesLlmExecutor` and request-specific model configuration for LLM calls
 - `CliReporter` for output

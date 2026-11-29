@@ -14,13 +14,45 @@ function normalizeRoot(endpoint: string): string {
 }
 
 export function normalizeOpenAiEndpoint(endpoint: string): string {
-  const root = normalizeRoot(endpoint);
-  return /\/v1$/i.test(root) ? root : `${root}/v1`;
+  const trimmed = normalizeRoot(endpoint);
+  try {
+    const url = new URL(trimmed);
+    let pathname = url.pathname.replace(/\/+$/, "");
+    pathname = pathname.replace(/\/chat\/completions$/i, "");
+    if (!pathname) {
+      pathname = "/v1";
+    } else if (
+      !/\/v\d+(?:[a-z0-9_-]*)(?:\/openai)?$/i.test(pathname) &&
+      !/\/openai$/i.test(pathname)
+    ) {
+      pathname = `${pathname}/v1`;
+    }
+    url.pathname = pathname;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    const stripped = trimmed.replace(/\/chat\/completions$/i, "");
+    return /\/v\d+(?:[a-z0-9_-]*)(?:\/openai)?$/i.test(stripped) ||
+      /\/openai$/i.test(stripped)
+      ? stripped
+      : `${stripped}/v1`;
+  }
 }
 
 export function normalizeOllamaEndpoint(endpoint: string): string {
-  const root = normalizeRoot(endpoint);
-  return /\/api$/i.test(root) ? root : `${root}/api`;
+  const trimmed = normalizeRoot(endpoint);
+  try {
+    const url = new URL(trimmed);
+    let pathname = url.pathname.replace(/\/+$/, "");
+    pathname = pathname.replace(/\/chat$/i, "");
+    if (!/\/api$/i.test(pathname)) {
+      pathname = `${pathname}/api`;
+    }
+    url.pathname = pathname;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    const stripped = trimmed.replace(/\/chat$/i, "");
+    return /\/api$/i.test(stripped) ? stripped : `${stripped}/api`;
+  }
 }
 
 type ProviderOptionMap = Record<
@@ -39,28 +71,30 @@ function buildOpenAiProviderOptions(
     ...(settings.min_p !== undefined ? { min_p: settings.min_p } : {}),
   };
 
-  if (mode === "off") {
-    options.think = false;
-    options.encapsulate_thinking = false;
-    options.reasoning_format = "none";
-    options.reasoningEffort = "none";
-  } else if (mode === "think") {
+  if (mode === "think") {
     options.think = requested;
-  } else {
-    options.extra_body = { reasoning: { enabled: requested } };
+  } else if (mode === "openai") {
+    options.reasoning = { enabled: requested };
   }
 
   if (mode !== "off" && requested && settings.reasoning_effort) {
     options.reasoningEffort = settings.reasoning_effort;
   }
 
-  return { openaiCompatible: options };
+  return Object.keys(options).length > 0 ? { openaiCompatible: options } : {};
 }
 
 function buildOllamaProviderOptions(
   settings: CompletionSettings,
 ): ProviderOptionMap {
   const options: Record<string, JSONValue | undefined> = {};
+  if (settings.max_tokens !== undefined) {
+    options.num_predict = settings.max_tokens;
+  }
+  if (settings.temperature !== undefined) {
+    options.temperature = settings.temperature;
+  }
+  if (settings.top_p !== undefined) options.top_p = settings.top_p;
   if (settings.num_ctx !== undefined) options.num_ctx = settings.num_ctx;
   if (settings.top_k !== undefined) options.top_k = settings.top_k;
   if (settings.min_p !== undefined) options.min_p = settings.min_p;
@@ -104,6 +138,9 @@ export function createLanguageModel(
   settings: CompletionSettings = {},
 ): LanguageModel {
   const headers: Record<string, string> = {};
+  if (config.provider === "ollama" && config.apiKey?.trim()) {
+    headers["Authorization"] = `Bearer ${config.apiKey.trim()}`;
+  }
   if (config.httpReferer) headers["HTTP-Referer"] = config.httpReferer;
   if (config.xTitle) headers["X-Title"] = config.xTitle;
 
@@ -116,12 +153,18 @@ export function createLanguageModel(
       name: "openaiCompatible",
       baseURL: normalizeOpenAiEndpoint(config.endpoint),
       apiKey: config.apiKey ?? "",
+      supportsStructuredOutputs: true,
+      includeUsage: true,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
     })(config.model);
 
   const providerOptions = config.provider === "ollama"
     ? buildOllamaProviderOptions(settings)
     : buildOpenAiProviderOptions(settings);
+
+  if (Object.keys(providerOptions).length === 0) {
+    return baseModel;
+  }
 
   return wrapLanguageModel({
     model: baseModel,

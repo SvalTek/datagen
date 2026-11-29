@@ -28,10 +28,13 @@ local ctx = ...
 return { value = Object.get(ctx.stageInput, "value", 0) }
 ```
 
-Each invocation creates its own bridge and diagnostic buffers. Standard
-libraries are enabled. Runtime precedence is stage overrides, workflow defaults,
-then built-in defaults. The bridge closes in `finally`, including initialization
-and execution failures.
+Each invocation creates its own bridge and diagnostic buffers with
+`structuredClone(input.context)` isolating host state. Standard libraries are
+enabled, while dangerous globals (`debug`, `io`, `dofile`, `loadfile`,
+`package.loadlib`, `os.execute`, `os.exit`) are removed during sandbox
+initialization. Runtime precedence is stage overrides, workflow defaults, then
+built-in defaults. The bridge closes safely in `finally`, including
+initialization and execution failures.
 
 The result must be JSON-serializable. Missing returns, functions, non-finite
 numbers, and circular references fail output validation. Script loading failures

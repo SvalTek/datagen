@@ -1,6 +1,33 @@
 import { LuaBinder, LuaBinding, LuaBindings } from "LuaBridge";
 import { coerceList, resolveKeyOrFn } from "./internal/lists.ts";
+import { isEmptyPlainObject, isLuaTruthy } from "./internal/values.ts";
 import { getValueAtPath } from "../lib/ObjectPath.ts";
+
+function canonicalJsonKey(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonKey(item)).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, val]) => `${JSON.stringify(key)}:${canonicalJsonKey(val)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function mapToPlainObject<T>(map: Map<string, T>): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [key, value] of map.entries()) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
 
 @LuaBinder({ namespace: "List", readonly: true })
 export class ListBindings extends LuaBindings {
@@ -20,7 +47,7 @@ export class ListBindings extends LuaBindings {
       throw new Error("List.filter requires a callback");
     }
     return coerceList(list, "List.filter").filter((item, index, values) =>
-      Boolean(fn(item, index + 1, values))
+      isLuaTruthy(fn(item, index + 1, values))
     );
   }
 
@@ -41,7 +68,7 @@ export class ListBindings extends LuaBindings {
       throw new Error("List.find requires a callback");
     }
     return coerceList(list, "List.find").find((item, index, values) =>
-      Boolean(fn(item, index + 1, values))
+      isLuaTruthy(fn(item, index + 1, values))
     );
   }
 
@@ -56,6 +83,9 @@ export class ListBindings extends LuaBindings {
       const mapped = fn(item, index + 1, values);
       if (Array.isArray(mapped)) {
         out.push(...mapped);
+      } else if (isEmptyPlainObject(mapped)) {
+        // An empty Lua table `{}` represents an empty list.
+        continue;
       } else if (mapped !== null && mapped !== undefined) {
         out.push(mapped);
       }
@@ -66,28 +96,32 @@ export class ListBindings extends LuaBindings {
   @LuaBinding()
   static groupBy(list: unknown, keyOrFn: unknown) {
     const values = coerceList(list, "List.groupBy");
-    const out: Record<string, unknown[]> = {};
+    const groups = new Map<string, unknown[]>();
     values.forEach((item, index) => {
       const key = String(
         resolveKeyOrFn(item, keyOrFn, "List.groupBy", index, values),
       );
-      out[key] ??= [];
-      out[key].push(item);
+      const bucket = groups.get(key);
+      if (bucket) {
+        bucket.push(item);
+      } else {
+        groups.set(key, [item]);
+      }
     });
-    return out;
+    return mapToPlainObject(groups);
   }
 
   @LuaBinding()
   static indexBy(list: unknown, keyOrFn: unknown) {
     const values = coerceList(list, "List.indexBy");
-    const out: Record<string, unknown> = {};
+    const indexed = new Map<string, unknown>();
     values.forEach((item, index) => {
       const key = String(
         resolveKeyOrFn(item, keyOrFn, "List.indexBy", index, values),
       );
-      out[key] = item;
+      indexed.set(key, item);
     });
-    return out;
+    return mapToPlainObject(indexed);
   }
 
   @LuaBinding()
@@ -109,7 +143,7 @@ export class ListBindings extends LuaBindings {
     const out: unknown[] = [];
     const seen = new Set<string>();
     for (const item of coerceList(list, "List.unique")) {
-      const key = JSON.stringify(item);
+      const key = canonicalJsonKey(item);
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(item);
@@ -127,13 +161,13 @@ export class ListBindings extends LuaBindings {
   @LuaBinding()
   static countBy(list: unknown, keyOrFn: unknown) {
     const values = coerceList(list, "List.countBy");
-    const out: Record<string, number> = {};
+    const counts = new Map<string, number>();
     values.forEach((item, index) => {
       const key = String(
         resolveKeyOrFn(item, keyOrFn, "List.countBy", index, values),
       );
-      out[key] = (out[key] ?? 0) + 1;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     });
-    return out;
+    return mapToPlainObject(counts);
   }
 }

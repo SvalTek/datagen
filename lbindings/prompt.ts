@@ -34,7 +34,7 @@ export class PromptBindings extends LuaBindings {
 
   @LuaBinding()
   static codeFence(text: unknown, lang?: unknown) {
-    const language = lang === undefined ? "" : String(lang);
+    const language = lang == null ? "" : String(lang);
     return `\`\`\`${language}\n${String(text ?? "")}\n\`\`\``;
   }
 

@@ -43,13 +43,22 @@ stages:
       Generate 20 product records as a JSON array.
       Each record should include sku, category, and price.
       Return valid JSON only.
+    constrain:
+      type: array
+      items:
+        type: object
+        shape:
+          sku: { type: string }
+          category: { type: string }
+          price: { type: number }
 ```
 
 What this teaches:
 
 - A workflow can be one stage.
 - `batch` mode is implied when `mode` is omitted.
-- Datagen expects valid JSON stage output.
+- Declare `constrain` whenever downstream steps or final JSONL expect structured
+  objects/arrays.
 
 > **Callout: `id` vs `name`** `id` is the stable stage key for
 > dependencies/reporting. You can keep `name` for readability if you want, but
@@ -69,6 +78,14 @@ stages:
       Generate 50 support ticket objects as a JSON array.
       Include ticketId, priority, and summary.
       Return valid JSON only.
+    constrain:
+      type: array
+      items:
+        type: object
+        shape:
+          ticketId: { type: string }
+          priority: { type: string }
+          summary: { type: string }
 
   - id: normalize_ticket
     mode: iter
@@ -76,6 +93,12 @@ stages:
     instructions: >
       Normalize the current item.
       Return one JSON object only.
+    constrain:
+      type: object
+      shape:
+        ticketId: { type: string }
+        priority: { type: string }
+        summary: { type: string }
 ```
 
 What this teaches:
@@ -124,12 +147,24 @@ stages:
     instructions: >
       Generate an array of customer objects with id and note.
       Output valid JSON only.
+    constrain:
+      type: array
+      items:
+        type: object
+        shape:
+          id: { type: string }
+          note: { type: string }
 
   - id: clean_note
     mode: iter
     instructions: >
       Clean the current item's note text.
       Return one JSON object with the same id and cleaned note.
+    constrain:
+      type: object
+      shape:
+        id: { type: string }
+        note: { type: string }
 ```
 
 ### How output flows to the next stage
@@ -241,6 +276,11 @@ stages:
     instructions: >
       Rewrite the current item summary in a more concise style.
       Return one JSON object only.
+    constrain:
+      type: object
+      shape:
+        summary: { type: string }
+        originalSummary: { type: string }
     validate:
       rules:
         - path: summary
@@ -624,6 +664,12 @@ Use `mode: lua` when you need deterministic scripted logic between model stages.
 stages:
   - id: seed
     instructions: Return one JSON object with records.
+    constrain:
+      type: object
+      shape:
+        records:
+          type: array
+          items: { type: object }
 
   - id: compute_flags
     mode: lua

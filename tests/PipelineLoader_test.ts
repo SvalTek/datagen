@@ -1093,3 +1093,100 @@ Deno.test("PipelineDocumentSchema rejects model without required model field", (
     Error,
   );
 });
+
+Deno.test("PipelineDocumentSchema enforces resolved stage key uniqueness, strict rules, constrain bounds, and mode coherence", () => {
+  // Resolved stage key collision (id "foo" vs name "foo")
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      stages: [
+        { id: "foo", instructions: "A" },
+        { name: "foo", instructions: "B" },
+      ],
+    })
+  );
+
+  // Unknown key on ValidationRuleSchema rejected
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      validate: {
+        rules: [{ kind: "regex", pattern: "^ok$", flag: "i" }],
+      },
+    })
+  );
+
+  // Invalid constrain bounds and regex
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      constrain: { type: "string", minLength: 10, maxLength: 2 },
+    })
+  );
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      constrain: { type: "string", pattern: "[unclosed" },
+    })
+  );
+
+  // Pipeline name with path separator
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      name: "sub/pipe",
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // JSON format with stream readMode
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      input: { path: "in.json", format: "json", readMode: "stream" },
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // roleField === contentField on remap
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      input: {
+        path: "in.jsonl",
+        remap: { kind: "alpaca", roleField: "text", contentField: "text" },
+      },
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // Lua at index 0 with explicit dependsOn can use previous_stage
+  const validLuaDag = PipelineDocumentSchema.parse({
+    stages: [
+      {
+        id: "consume",
+        mode: "lua",
+        dependsOn: ["seed"],
+        input: { source: "previous_stage" },
+        instructions: "Transform",
+        lua: { source: "inline", code: "return {}" },
+      },
+      { id: "seed", instructions: "Seed" },
+    ],
+  });
+  assertEquals(validLuaDag.stages.length, 2);
+
+  // retry rejected on lua & workflow_delegate
+  assertThrows(() =>
+    StageSchema.parse({
+      mode: "lua",
+      instructions: "Run",
+      lua: { source: "inline", code: "return {}" },
+      retry: { enabled: true, maxAttempts: 2 },
+    })
+  );
+  assertThrows(() =>
+    StageSchema.parse({
+      mode: "workflow_delegate",
+      instructions: "Delegate",
+      delegate: { workflowPath: "./child.yaml", inputFromPath: "x" },
+      retry: { enabled: true, maxAttempts: 2 },
+    })
+  );
+});

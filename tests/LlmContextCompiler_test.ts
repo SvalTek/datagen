@@ -67,20 +67,20 @@ Deno.test("context compiler preserves semantic block order and real history turn
     compiled.prompt,
     "<context>\nSeed is ready.\n</context>\n\n" +
       '<examples>\n<example id="ex-1">\n<input>\n[\n  "Question",\n' +
-      '  "Old answer"\n]</input>\n<output>\nNew answer</output>\n' +
+      '  "Old answer"\n]\n</input>\n<output>\nNew answer\n</output>\n' +
       "</example>\n</examples>\n\n" +
       "<rules>\nRules (include):\n- Keep the answer precise\n\n" +
       "Rules (exclude):\n- Do not add facts\n</rules>\n\n" +
       "<instructions>\nRewrite the current item.\n</instructions>\n\n" +
       "<previous_attempt>\nPrevious Attempt Failed: fix the validator mismatch.\n" +
-      "</previous_attempt>\n\nCURRENT TARGET",
+      "</previous_attempt>\n\n<input>\nCURRENT TARGET\n</input>",
   );
   const contextAt = compiled.prompt.indexOf("<context>\n");
   const examplesAt = compiled.prompt.indexOf("<examples>\n");
   const rulesAt = compiled.prompt.indexOf("<rules>\n");
   const stageInstructionsAt = compiled.prompt.indexOf("<instructions>\n");
   const hintAt = compiled.prompt.indexOf("<previous_attempt>\n");
-  const inputAt = compiled.prompt.indexOf("CURRENT TARGET");
+  const inputAt = compiled.prompt.indexOf("<input>\nCURRENT TARGET\n</input>");
   assertEquals(
     contextAt < examplesAt && examplesAt < rulesAt &&
       rulesAt < stageInstructionsAt && stageInstructionsAt < hintAt &&
@@ -113,9 +113,9 @@ Deno.test("context compiler keeps examples out of message history", async () => 
   assertEquals(compiled.instructions, "STANDING CONTRACT");
   assertEquals(
     compiled.prompt,
-    '<examples>\n<example id="ex-1">\n<input>\nExample input</input>\n' +
-      "<output>\nExample output</output>\n</example>\n</examples>\n\n" +
-      "<instructions>\nDo the task\n</instructions>\n\nCURRENT",
+    '<examples>\n<example id="ex-1">\n<input>\nExample input\n</input>\n' +
+      "<output>\nExample output\n</output>\n</example>\n</examples>\n\n" +
+      "<instructions>\nDo the task\n</instructions>\n\n<input>\nCURRENT\n</input>",
   );
   // Examples are instructional: they are shown once in the final user turn and
   // never enter history.
@@ -182,8 +182,8 @@ Deno.test("task examples preserve strings and pretty-print arrays", () => {
       input: ["one", "two"],
       output: "three",
     }]),
-    '<example id="ex-1">\n<input>\n[\n  "one",\n  "two"\n]</input>\n' +
-      "<output>\nthree</output>\n</example>",
+    '<example id="ex-1">\n<input>\n[\n  "one",\n  "two"\n]\n</input>\n' +
+      "<output>\nthree\n</output>\n</example>",
   );
 });
 
@@ -296,7 +296,10 @@ Deno.test("randomExamples deals a different slice per call and a stable one per 
       exampleOffset: callOffset,
       templateContext,
     });
-    return [...compiled.prompt.matchAll(/<input>\n([\s\S]*?)<\/input>/g)]
+    const examplesBlock = compiled.prompt.match(
+      /<examples>([\s\S]*?)<\/examples>/,
+    )?.[1] ?? "";
+    return [...examplesBlock.matchAll(/<input>\n([\s\S]*?)\n<\/input>/g)]
       .map((match) => match[1]);
   };
 
@@ -330,7 +333,10 @@ Deno.test("exampleCount without randomExamples keeps the first examples on every
       exampleOffset: callOffset,
       templateContext,
     });
-    return [...compiled.prompt.matchAll(/<input>\n([\s\S]*?)<\/input>/g)]
+    const examplesBlock = compiled.prompt.match(
+      /<examples>([\s\S]*?)<\/examples>/,
+    )?.[1] ?? "";
+    return [...examplesBlock.matchAll(/<input>\n([\s\S]*?)\n<\/input>/g)]
       .map((match) => match[1]);
   };
 
@@ -341,7 +347,37 @@ Deno.test("exampleCount without randomExamples keeps the first examples on every
 Deno.test("generated history budget resolves from config, numCtx, or the default", () => {
   assertEquals(resolveHistoryTokenBudget(undefined, undefined), 4096);
   assertEquals(resolveHistoryTokenBudget(undefined, { num_ctx: 8193 }), 4096);
+  assertEquals(resolveHistoryTokenBudget(undefined, { num_ctx: 0 }), 4096);
   assertEquals(resolveHistoryTokenBudget(123, { num_ctx: 8192 }), 123);
+});
+
+Deno.test("context compiler omits empty target_turn, trims whitespace-only conditionals, and shuffles full pools", async () => {
+  const compiled = await compileLlmContext({
+    stage: {
+      instructions: "Rewrite turn.",
+      context: "{% if false %}hidden{% endif %}   ",
+      rules: { include: ["{% if false %}skip{% endif %}  ", "Keep valid"] },
+      examples: [
+        { input: "a", output: "1" },
+        { input: "b", output: "2" },
+        { input: "c", output: "3" },
+        { input: "d", output: "4" },
+      ],
+      randomExamples: true,
+      exampleSeed: 42,
+    },
+    agentSystem: "SYSTEM",
+    inputText: "",
+    targetTurn: true,
+    exampleOffset: -1,
+    priorTurns: -2,
+    sourceHistory: [{ role: "user", content: "hi" }],
+    templateContext,
+  });
+  assertEquals(compiled.prompt.includes("<context>"), false);
+  assertEquals(compiled.prompt.includes("<target_turn>"), false);
+  assertEquals(compiled.prompt.includes("- \n"), false);
+  assertEquals(compiled.messageHistory, []);
 });
 
 Deno.test("generated history commits are isolated from the caller's array", () => {

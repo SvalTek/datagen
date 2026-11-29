@@ -1,4 +1,4 @@
-import type { ModelMessage } from "ai";
+import { APICallError, type ModelMessage } from "ai";
 import type { OutputMode } from "@vibesjs/sdk";
 import type { ZodType } from "zod";
 import type {
@@ -98,6 +98,8 @@ export interface LlmRequestBase {
   historyTokenBudget?: number;
   settings?: CompletionSettings;
   coordinates?: LlmCallCoordinates;
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export type LlmTextRequest = LlmRequestBase;
@@ -166,7 +168,56 @@ export function isAuthorizationFailure(message: string): boolean {
   return normalized.includes("http 401") || normalized.includes("http 403") ||
     normalized.includes("unauthorized") || normalized.includes("forbidden") ||
     normalized.includes("invalid api key") ||
+    normalized.includes("incorrect api key") ||
+    normalized.includes("no auth credentials") ||
     normalized.includes("authentication");
+}
+
+function inspectAuthStatus(
+  error: unknown,
+  visited = new Set<unknown>(),
+): boolean {
+  if (!error || typeof error !== "object") return false;
+  if (visited.has(error)) return false;
+  visited.add(error);
+
+  if (APICallError.isInstance(error)) {
+    if (error.statusCode === 401 || error.statusCode === 403) return true;
+  }
+
+  const candidate = error as {
+    statusCode?: unknown;
+    status?: unknown;
+    cause?: unknown;
+    lastError?: unknown;
+    errors?: unknown;
+  };
+  if (
+    candidate.statusCode === 401 || candidate.statusCode === 403 ||
+    candidate.status === 401 || candidate.status === 403
+  ) {
+    return true;
+  }
+  if (inspectAuthStatus(candidate.cause, visited)) return true;
+  if (inspectAuthStatus(candidate.lastError, visited)) return true;
+  if (Array.isArray(candidate.errors)) {
+    for (const nested of candidate.errors) {
+      if (inspectAuthStatus(nested, visited)) return true;
+    }
+  }
+  return false;
+}
+
+export function isAuthorizationError(error: unknown): boolean {
+  if (inspectAuthStatus(error)) return true;
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "string"
+    ? error
+    : error && typeof error === "object" && "message" in error
+    ? String((error as { message?: unknown }).message ?? "")
+    : String(error ?? "");
+  return isAuthorizationFailure(message);
 }
 
 export const ZERO_LLM_USAGE: LlmUsage = {

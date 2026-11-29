@@ -2,6 +2,7 @@ import type { PipelineInputConfig } from "../structures/TaskSchema.ts";
 import {
   InputDatasetRemapError,
   remapInputDataset,
+  remapInputRecord,
 } from "./InputDatasetRemapper.ts";
 
 export class InputDatasetParseError extends Error {
@@ -31,6 +32,10 @@ export function inferInputFormat(
   );
 }
 
+function stripBom(text: string): string {
+  return text.startsWith("\uFEFF") ? text.slice(1) : text;
+}
+
 async function* readNonEmptyLines(
   path: string,
 ): AsyncGenerator<{ line: string; lineNo: number }> {
@@ -49,9 +54,10 @@ async function* readNonEmptyLines(
       carry += decoder.decode(buffer.subarray(0, readCount), { stream: true });
       let newlineIndex = carry.indexOf("\n");
       while (newlineIndex >= 0) {
-        const rawLine = carry.slice(0, newlineIndex).replace(/\r$/, "");
+        let rawLine = carry.slice(0, newlineIndex).replace(/\r$/, "");
         carry = carry.slice(newlineIndex + 1);
         lineNo++;
+        if (lineNo === 1) rawLine = stripBom(rawLine);
         const line = rawLine.trim();
         if (line.length > 0) {
           yield { line, lineNo };
@@ -61,7 +67,9 @@ async function* readNonEmptyLines(
     }
 
     carry += decoder.decode();
-    const tail = carry.replace(/\r$/, "").trim();
+    let tailRaw = carry.replace(/\r$/, "");
+    if (lineNo === 0) tailRaw = stripBom(tailRaw);
+    const tail = tailRaw.trim();
     if (tail.length > 0) {
       lineNo++;
       yield { line: tail, lineNo };
@@ -74,7 +82,7 @@ async function* readNonEmptyLines(
 function parseJsonArray(text: string, filePath: string): unknown[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(stripBom(text));
   } catch (error) {
     throw new InputDatasetParseError(
       `Failed to parse JSON input file: ${filePath}`,
@@ -101,6 +109,9 @@ function applyRecordSlice(
   if (limit === undefined) {
     return records.slice(offset);
   }
+  if (limit <= 0) {
+    return [];
+  }
 
   return records.slice(offset, offset + limit);
 }
@@ -110,15 +121,24 @@ function parseJsonl(
   filePath: string,
   input: PipelineInputConfig,
 ): unknown[] {
-  const records: unknown[] = [];
-  const lines = text.split(/\r?\n/);
   const offset = input.offset ?? 0;
   const limit = input.limit;
+  if (limit !== undefined && limit <= 0) {
+    return [];
+  }
+
+  const records: unknown[] = [];
+  const lines = stripBom(text).split(/\r?\n/);
   let seenRecords = 0;
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index].trim();
     if (!line) continue;
+
+    if (seenRecords < offset) {
+      seenRecords++;
+      continue;
+    }
 
     let parsed: unknown;
     try {
@@ -130,12 +150,7 @@ function parseJsonl(
       );
     }
 
-    if (seenRecords >= offset) {
-      if (limit === undefined || records.length < limit) {
-        records.push(parsed);
-      }
-    }
-
+    records.push(parsed);
     seenRecords++;
     if (limit !== undefined && records.length >= limit) {
       break;
@@ -149,12 +164,21 @@ async function parseJsonlStreamed(
   filePath: string,
   input: PipelineInputConfig,
 ): Promise<unknown[]> {
-  const records: unknown[] = [];
   const offset = input.offset ?? 0;
   const limit = input.limit;
+  if (limit !== undefined && limit <= 0) {
+    return [];
+  }
+
+  const records: unknown[] = [];
   let seenRecords = 0;
 
   for await (const { line, lineNo } of readNonEmptyLines(filePath)) {
+    if (seenRecords < offset) {
+      seenRecords++;
+      continue;
+    }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -165,12 +189,7 @@ async function parseJsonlStreamed(
       );
     }
 
-    if (seenRecords >= offset) {
-      if (limit === undefined || records.length < limit) {
-        records.push(parsed);
-      }
-    }
-
+    records.push(parsed);
     seenRecords++;
     if (limit !== undefined && records.length >= limit) {
       break;
@@ -192,10 +211,19 @@ export async function* streamInputDataset(
 
   const offset = input.offset ?? 0;
   const limit = input.limit;
+  if (limit !== undefined && limit <= 0) {
+    return;
+  }
+
   let seenRecords = 0;
   let yieldedRecords = 0;
 
   for await (const { line, lineNo } of readNonEmptyLines(input.path)) {
+    if (seenRecords < offset) {
+      seenRecords++;
+      continue;
+    }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -206,18 +234,29 @@ export async function* streamInputDataset(
       );
     }
 
-    if (seenRecords >= offset) {
-      const record = input.remap
-        ? remapInputDataset([parsed], input.remap)[0]
-        : parsed;
-      yield record;
-      yieldedRecords++;
-      if (limit !== undefined && yieldedRecords >= limit) {
-        break;
+    let record: unknown;
+    if (input.remap) {
+      try {
+        record = remapInputRecord(parsed, input.remap, yieldedRecords + 1);
+      } catch (error) {
+        if (error instanceof InputDatasetRemapError) {
+          throw error;
+        }
+        throw new InputDatasetRemapError(
+          "Failed to remap input dataset records",
+          { cause: error },
+        );
       }
+    } else {
+      record = parsed;
     }
 
+    yield record;
+    yieldedRecords++;
     seenRecords++;
+    if (limit !== undefined && yieldedRecords >= limit) {
+      break;
+    }
   }
 }
 
@@ -232,6 +271,10 @@ export async function countInputDatasetRecords(
 
   const offset = input.offset ?? 0;
   const limit = input.limit;
+  if (limit !== undefined && limit <= 0) {
+    return 0;
+  }
+
   let seenRecords = 0;
   let countedRecords = 0;
 

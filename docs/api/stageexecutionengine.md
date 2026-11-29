@@ -21,9 +21,11 @@ failure.
 ## LLM execution
 
 `batch` and `iter` compile context through `llm/context_compiler.ts` and call a
-`StageGenerationAgent`. Constrained stages use Vibes structured output;
-unconstrained stages retain Datagen JSON parsing/repair. Datagen still owns
-validation, retry feedback, trace construction, and metadata aggregation.
+`StageGenerationAgent`. Constrained stages use Vibes structured output
+(`native`, `tool`, or `prompted`); unconstrained stages return text as-is.
+Datagen owns retry handling (for `batch`, `iter`, and `record_transform`),
+semantic validation, feedback, trace construction, `when.strict` error
+reporting, abort cancellation, and metadata aggregation.
 
 An `iter` stage with `includeHistory: true` uses one
 `GeneratedHistoryController` across its ordered items. It commits messages only

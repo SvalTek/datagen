@@ -112,4 +112,15 @@ Deno.test("object path helpers fail on missing or invalid paths", () => {
     () => getValueAtPath({ conversations: {} }, "conversations.0"),
     Error,
   );
+  assertThrows(() => getValueAtPath({}, "toString"), Error);
+  assertThrows(
+    () => setValueAtPathCloneOrCreate({}, "__proto__.polluted", "yes"),
+    Error,
+  );
+  assertThrows(
+    () => setValueAtPathCreate({}, "constructor.prototype.polluted", "yes"),
+    Error,
+  );
+  assertThrows(() => deleteValueAtPath({}, "__proto__.toString"), Error);
+  assertEquals(({} as Record<string, unknown>).polluted, undefined);
 });

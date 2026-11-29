@@ -10,8 +10,18 @@ import {
   InputDatasetValidationError,
 } from "./lib/InputDatasetLoader.ts";
 import { CliReporter, type ConsoleMode } from "./lib/CliReporter.ts";
-import type { PipelineProvider } from "./structures/TaskSchema.ts";
+import {
+  ensureParentDir,
+  resolveTaskName,
+  stringifyJson,
+  toErrorDetail,
+} from "./lib/RunUtils.ts";
+import type {
+  PipelineDocument,
+  PipelineProvider,
+} from "./structures/TaskSchema.ts";
 import { executeWorkflowFile } from "./lib/WorkflowRuntime.ts";
+import { resolve } from "@std/path";
 
 const EXIT_OK = 0;
 const EXIT_USAGE_OR_CONFIG_ERROR = 2;
@@ -40,7 +50,8 @@ interface CliOptions {
 }
 
 type CliParseResult =
-  | { ok: true; options: CliOptions }
+  | { ok: true; help: true }
+  | { ok: true; help?: false; options: CliOptions }
   | { ok: false; message: string; showUsage: boolean };
 
 function usage(): string {
@@ -77,6 +88,9 @@ function usage(): string {
 }
 
 function parseNumberArg(raw: string, flagName: string): number | string {
+  if (!raw.trim()) {
+    return `Invalid value for ${flagName}: ${raw}`;
+  }
   const parsed = Number(raw);
   if (!Number.isFinite(parsed)) {
     return `Invalid value for ${flagName}: ${raw}`;
@@ -86,7 +100,7 @@ function parseNumberArg(raw: string, flagName: string): number | string {
 
 function parseCliArgs(args: string[]): CliParseResult {
   if (args.includes("--help")) {
-    return { ok: false, message: usage(), showUsage: false };
+    return { ok: true, help: true };
   }
 
   let pipelinePath: string | undefined;
@@ -120,28 +134,22 @@ function parseCliArgs(args: string[]): CliParseResult {
       return value;
     };
 
+    const failMissing = (flag: string): CliParseResult => ({
+      ok: false,
+      message: `Missing value for ${flag}`,
+      showUsage: true,
+    });
+
     switch (arg) {
       case "--model": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --model",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.model = value;
         break;
       }
       case "--console": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --console",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         if (
           value !== "summary" && value !== "warnings" && value !== "quiet" &&
           value !== "full"
@@ -167,109 +175,55 @@ function parseCliArgs(args: string[]): CliParseResult {
         break;
       case "--api-key": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --api-key",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.apiKey = value;
         break;
       }
       case "--http-referer": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --http-referer",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.httpReferer = value;
         break;
       }
       case "--x-title": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --x-title",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.xTitle = value;
         break;
       }
       case "--out": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --out",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.outputPath = value;
         break;
       }
       case "--context": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --context",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.contextInline = value;
         break;
       }
       case "--context-file": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --context-file",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.contextFilePath = value;
         break;
       }
       case "--output-dir": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --output-dir",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.outputDir = value;
         break;
       }
       case "--endpoint": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --endpoint",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.endpoint = value;
         break;
       }
       case "--provider": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --provider",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         if (value !== "openai" && value !== "ollama") {
           return {
             ok: false,
@@ -283,16 +237,16 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--max-tokens": {
         const value = takeValue();
-        if (!value) {
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--max-tokens");
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 0
+        ) {
           return {
             ok: false,
-            message: "Missing value for --max-tokens",
+            message: "Invalid value for --max-tokens. Expected integer >= 0",
             showUsage: true,
           };
-        }
-        const parsed = parseNumberArg(value, "--max-tokens");
-        if (typeof parsed === "string") {
-          return { ok: false, message: parsed, showUsage: true };
         }
         options.completionOptions = {
           ...options.completionOptions,
@@ -302,13 +256,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--temperature": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --temperature",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--temperature");
         if (typeof parsed === "string") {
           return { ok: false, message: parsed, showUsage: true };
@@ -321,20 +269,14 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--num-ctx": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --num-ctx",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--num-ctx");
         if (
-          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 0
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
         ) {
           return {
             ok: false,
-            message: "Invalid value for --num-ctx. Expected integer >= 0",
+            message: "Invalid value for --num-ctx. Expected integer >= 1",
             showUsage: true,
           };
         }
@@ -346,13 +288,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--top-p": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --top-p",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--top-p");
         if (typeof parsed === "string") {
           return { ok: false, message: parsed, showUsage: true };
@@ -365,13 +301,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--top-k": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --top-k",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--top-k");
         if (
           typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 0
@@ -390,13 +320,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--min-p": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --min-p",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--min-p");
         if (typeof parsed === "string") {
           return { ok: false, message: parsed, showUsage: true };
@@ -409,13 +333,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--parallelism": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --parallelism",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--parallelism");
         if (
           typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
@@ -431,25 +349,13 @@ function parseCliArgs(args: string[]): CliParseResult {
       }
       case "--resume": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --resume",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         options.resumePath = value;
         break;
       }
       case "--checkpoint-every": {
         const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --checkpoint-every",
-            showUsage: true,
-          };
-        }
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--checkpoint-every");
         if (
           typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
@@ -481,16 +387,6 @@ function parseCliArgs(args: string[]): CliParseResult {
   return { ok: true, options };
 }
 
-function toErrorDetail(error: unknown): Record<string, unknown> {
-  if (error instanceof Error) {
-    return {
-      name: error.name,
-      message: error.message,
-    };
-  }
-  return { message: String(error) };
-}
-
 function classifyTopLevelError(error: unknown): {
   errorType: string;
   hint?: string;
@@ -504,6 +400,9 @@ function classifyTopLevelError(error: unknown): {
     message.includes("http 403") ||
     message.includes("unauthorized") ||
     message.includes("forbidden") ||
+    message.includes("invalid api key") ||
+    message.includes("incorrect api key") ||
+    message.includes("no auth credentials") ||
     message.includes("authentication")
   ) {
     return {
@@ -514,19 +413,6 @@ function classifyTopLevelError(error: unknown): {
   }
 
   return { errorType: "RuntimeError" };
-}
-
-function stringifyJson(value: unknown): string {
-  return JSON.stringify(
-    value,
-    (_key, currentValue) => {
-      if (currentValue instanceof Error) {
-        return toErrorDetail(currentValue);
-      }
-      return currentValue;
-    },
-    2,
-  );
 }
 
 function resolveProgressEnabled(options: CliOptions): boolean {
@@ -558,33 +444,16 @@ async function resolveInitialContext(
   return undefined;
 }
 
-function resolveTaskName(
-  pipelineName: string | undefined,
-  pipelinePath: string,
-): string {
-  if (pipelineName?.trim()) {
-    const trimmed = pipelineName.trim();
-    if (/[\\/]/.test(trimmed)) {
-      return "task";
-    }
-    return trimmed;
-  }
-  const pathParts = pipelinePath.split(/[/\\]/);
-  const fileName = pathParts[pathParts.length - 1] || "task";
-  return fileName.replace(/\.[^.]+$/, "") || "task";
-}
-
-function ensureParentDir(path: string): Promise<void> {
-  const parent = path.replace(/[\\/][^\\/]+$/, "");
-  return Deno.mkdir(parent, { recursive: true }).catch(() => {});
-}
-
 export async function runMain(args: string[]): Promise<number> {
   const parsed = parseCliArgs(args);
   if (!parsed.ok) {
     console.error(parsed.message);
     if (parsed.showUsage) console.error(`\n${usage()}`);
-    return parsed.message === usage() ? EXIT_OK : EXIT_USAGE_OR_CONFIG_ERROR;
+    return EXIT_USAGE_OR_CONFIG_ERROR;
+  }
+  if (parsed.help) {
+    console.log(usage());
+    return EXIT_OK;
   }
 
   const { options } = parsed;
@@ -606,6 +475,7 @@ export async function runMain(args: string[]): Promise<number> {
     console.error(
       `Failed to load initial context: ${toErrorDetail(error).message}`,
     );
+    reporter.dispose();
     return EXIT_USAGE_OR_CONFIG_ERROR;
   }
 
@@ -631,16 +501,14 @@ export async function runMain(args: string[]): Promise<number> {
   }
 
   let reportPath = options.outputPath;
-  let loadedPipelineName: string | undefined;
-  let loadedPipelineOutputDir: string | undefined;
+  let loadedPipeline: PipelineDocument | undefined;
 
   try {
-    const loadedPipeline = await loadPipelineFromFile(options.pipelinePath);
-    loadedPipelineName = loadedPipeline.name;
-    loadedPipelineOutputDir = loadedPipeline.outputDir;
+    loadedPipeline = await loadPipelineFromFile(options.pipelinePath);
 
     const run = await executeWorkflowFile({
       pipelinePath: options.pipelinePath,
+      pipeline: loadedPipeline,
       overrides: {
         model: options.model,
         apiKey: options.apiKey,
@@ -663,18 +531,28 @@ export async function runMain(args: string[]): Promise<number> {
       abortSignal: abortController.signal,
     });
     reportPath = run.reportPath;
-    if (options.consoleMode !== "warnings") {
-      reporter.printWarnings(run.warnings);
+
+    if (run.result.ok) {
+      reporter.finishSuccess({
+        outputJsonlPath: run.outputJsonlPath,
+        reportPath: run.reportPath,
+        warningsCount: run.warnings.length,
+        durationMs: run.durationMs,
+        stageMeta: run.result.stageMeta,
+      });
+    } else {
+      const interrupted = run.result.failedStage?.error.kind === "interrupted";
+      reporter.finishFailure({
+        label: interrupted ? "Interrupted" : "Failed",
+        errorType: interrupted ? "Interrupted" : "StageExecutionError",
+        hint: run.result.failedStage?.error.message,
+        reportPath: run.reportPath,
+        durationMs: run.durationMs,
+      });
     }
-    reporter.finishSuccess({
-      outputJsonlPath: run.outputJsonlPath,
-      reportPath: run.reportPath,
-      warningsCount: run.warnings.length,
-      durationMs: run.durationMs,
-      stageMeta: run.result.stageMeta,
-    });
+
     if (options.consoleMode === "full") {
-      reporter.printFullReport(run.reportJson);
+      reporter.printFullReport(run.reportJson, !run.result.ok);
     }
     return run.result.failedStage?.error.kind === "interrupted"
       ? EXIT_INTERRUPTED
@@ -683,7 +561,14 @@ export async function runMain(args: string[]): Promise<number> {
       : EXIT_STAGE_EXECUTION_FAILED;
   } catch (error) {
     const endedAt = new Date();
-    const classifiedRuntimeError = classifyTopLevelError(error);
+    const isKnownConfigError = error instanceof PipelineParseError ||
+      error instanceof PipelineValidationError ||
+      error instanceof InputDatasetParseError ||
+      error instanceof InputDatasetValidationError ||
+      error instanceof InputDatasetRemapError;
+    const classifiedRuntimeError = isKnownConfigError
+      ? undefined
+      : classifyTopLevelError(error);
     const errorType = error instanceof PipelineParseError
       ? "PipelineParseError"
       : error instanceof PipelineValidationError
@@ -694,36 +579,27 @@ export async function runMain(args: string[]): Promise<number> {
       ? "InputDatasetValidationError"
       : error instanceof InputDatasetRemapError
       ? "InputDatasetRemapError"
-      : classifiedRuntimeError.errorType;
+      : classifiedRuntimeError!.errorType;
 
-    if (!loadedPipelineName || !loadedPipelineOutputDir) {
-      try {
-        const pipeline = await loadPipelineFromFile(options.pipelinePath);
-        loadedPipelineName = pipeline.name;
-        loadedPipelineOutputDir = pipeline.outputDir;
-      } catch {
-        // Keep fallback below when pipeline cannot be loaded.
-      }
-    }
     reportPath ??= (() => {
-      const outputDir = options.outputDir ?? loadedPipelineOutputDir ??
+      const outputDir = options.outputDir ?? loadedPipeline?.outputDir ??
         "./output";
       const taskName = resolveTaskName(
-        loadedPipelineName,
+        loadedPipeline?.name,
         options.pipelinePath,
+        { fallbackOnInvalidName: true },
       );
-      return `${outputDir.replace(/[\\/]+$/, "")}/${taskName}.report.json`;
+      return resolve(outputDir, `${taskName}.report.json`);
     })();
-    await ensureParentDir(reportPath);
 
     const failureReport = stringifyJson({
       ok: false,
       errorType,
-      errorHint: classifiedRuntimeError.hint,
+      errorHint: classifiedRuntimeError?.hint,
       error: toErrorDetail(error),
       pipeline: {
         source: options.pipelinePath,
-        name: loadedPipelineName,
+        name: loadedPipeline?.name,
       },
       model: fallbackModel,
       startedAt: startedAt.toISOString(),
@@ -731,10 +607,19 @@ export async function runMain(args: string[]): Promise<number> {
       durationMs: endedAt.getTime() - startedAt.getTime(),
     });
 
-    await Deno.writeTextFile(reportPath, failureReport);
+    try {
+      await ensureParentDir(reportPath);
+      await Deno.writeTextFile(reportPath, failureReport);
+    } catch (writeError) {
+      console.error(
+        `Failed to write failure report '${reportPath}': ${
+          toErrorDetail(writeError).message
+        }`,
+      );
+    }
     reporter.finishFailure({
       errorType,
-      hint: classifiedRuntimeError.hint,
+      hint: classifiedRuntimeError?.hint,
       reportPath,
       durationMs: endedAt.getTime() - startedAt.getTime(),
     });
@@ -743,6 +628,7 @@ export async function runMain(args: string[]): Promise<number> {
     }
     return EXIT_USAGE_OR_CONFIG_ERROR;
   } finally {
+    reporter.dispose();
     try {
       Deno.removeSignalListener("SIGINT", onInterrupt);
     } catch {

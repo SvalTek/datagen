@@ -214,8 +214,9 @@ Deno.test("CliReporter warning output clears an active progress line first", () 
 
   assertEquals(rawStdout.length, 2);
   assertStringIncludes(rawStdout[0], "\r[rewrite] 1/3");
-  assertStringIncludes(rawStdout[1], "\r");
-  assertStringIncludes(rawStdout[1], "\n");
+  assertEquals(rawStdout[1].startsWith("\r"), true);
+  assertEquals(rawStdout[1].endsWith("\r"), true);
+  assertEquals(rawStdout[1].includes("\n"), false);
   assertEquals(
     stdout[0],
     "WARN stage=rewrite record=4 kind=validator_mismatch",
@@ -274,11 +275,10 @@ Deno.test("CliReporter progress rendering updates a single line", () => {
     warningsSoFar: 1,
   });
 
-  assertEquals(rawStdout.length, 3);
+  assertEquals(rawStdout.length, 2);
   assertStringIncludes(rawStdout[0], "\r[rewrite] 1/3");
   assertStringIncludes(rawStdout[1], "\r[rewrite] 3/3");
-  assertStringIncludes(rawStdout[2], "\r[rewrite] 3/3");
-  assertStringIncludes(rawStdout[2], "complete");
+  assertStringIncludes(rawStdout[1], "complete");
 });
 
 Deno.test("CliReporter unknown-total progress does not render as complete", () => {
@@ -355,4 +355,100 @@ Deno.test("CliReporter clears startup heartbeat when real progress arrives", () 
   assertEquals(rawStdout.length, 2);
   assertStringIncludes(rawStdout[0], "\rstarting.");
   assertStringIncludes(rawStdout[1], "\r[rewrite] 1/3");
+});
+
+Deno.test("CliReporter dispose cancels active startup pulse interval", () => {
+  const cleared: unknown[] = [];
+  const reporter = new CliReporter({
+    consoleMode: "summary",
+    progressEnabled: true,
+    showThoughts: false,
+  }, {
+    writeStdoutLine: () => {},
+    writeStderrLine: () => {},
+    writeStdoutRaw: () => {},
+    writeStderrRaw: () => {},
+    now: () => 0,
+    setInterval: () => 99,
+    clearInterval: (id) => {
+      cleared.push(id);
+    },
+  });
+
+  reporter.startRun({
+    pipelineName: "demo",
+    pipelinePath: "demo.pipeline.yaml",
+    model: "mock-model",
+    outputJsonlPath: "./tests/outputs/demo.jsonl",
+    stageCount: 1,
+  });
+  reporter.dispose();
+
+  assertEquals(cleared, [99]);
+});
+
+Deno.test("CliReporter onThoughts routes to stderr in full mode and is suppressed in quiet mode", () => {
+  const full = makeReporter({
+    consoleMode: "full",
+    progressEnabled: false,
+    showThoughts: true,
+  });
+  full.reporter.onThoughts("internal thought");
+  assertEquals(full.stdout, []);
+  assertEquals(full.stderr, ["Model thoughts:", "internal thought"]);
+
+  const quiet = makeReporter({
+    consoleMode: "quiet",
+    progressEnabled: false,
+    showThoughts: true,
+  });
+  quiet.reporter.onThoughts("internal thought");
+  assertEquals(quiet.stdout, []);
+  assertEquals(quiet.stderr, []);
+});
+
+Deno.test("CliReporter throttles unknown-total progress within 100ms window", () => {
+  let currentNow = 0;
+  const rawStdout: string[] = [];
+  const reporter = new CliReporter({
+    consoleMode: "summary",
+    progressEnabled: true,
+    showThoughts: false,
+  }, {
+    writeStdoutLine: () => {},
+    writeStderrLine: () => {},
+    writeStdoutRaw: (text) => rawStdout.push(text),
+    writeStderrRaw: () => {},
+    now: () => currentNow,
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+
+  reporter.onProgress({
+    stageIdentifier: "stream",
+    stageIndex: 0,
+    mode: "record_transform",
+    current: 1,
+    warningsSoFar: 0,
+  });
+  currentNow = 50;
+  reporter.onProgress({
+    stageIdentifier: "stream",
+    stageIndex: 0,
+    mode: "record_transform",
+    current: 2,
+    warningsSoFar: 0,
+  });
+  currentNow = 120;
+  reporter.onProgress({
+    stageIdentifier: "stream",
+    stageIndex: 0,
+    mode: "record_transform",
+    current: 3,
+    warningsSoFar: 0,
+  });
+
+  assertEquals(rawStdout.length, 2);
+  assertStringIncludes(rawStdout[0], "\r[stream] 1");
+  assertStringIncludes(rawStdout[1], "\r[stream] 3");
 });

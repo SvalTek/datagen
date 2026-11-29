@@ -113,3 +113,12 @@ Deno.test("TextTemplate propagates errors from value functions", async () => {
     "boom",
   );
 });
+
+Deno.test("TextTemplate performs single-pass substitution without cross-argument injection or $& mangling", async () => {
+  const t = new TextTemplate("{a} {b} ${...} $1");
+  const out = await t(
+    { a: "{b} $1", b: "VALUE" },
+    "$$ $&",
+  );
+  assertEquals(out, "{b} $1 VALUE $$ $& $$ $&");
+});

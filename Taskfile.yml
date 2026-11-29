@@ -11,7 +11,7 @@ tasks:
 
   install:
     desc: Install Datagen globally from local repo source.
-    cmd: deno install -g -f -n datagen -A main.ts --config ./deno.jsonc
+    cmd: deno install -g -f -n datagen --config ./deno.jsonc -A main.ts
 
   uninstall:
     desc: Uninstall Datagen globally.

@@ -7,14 +7,19 @@ export function coerceList(value: unknown, helperName: string): unknown[] {
   }
 
   const record = value as Record<string, unknown>;
-  const numericKeys = Object.keys(record)
-    .filter((key) => /^\d+$/.test(key))
-    .map((key) => Number.parseInt(key, 10))
-    .sort((a, b) => a - b);
-
-  if (numericKeys.length === 0) {
-    throw new Error(`${helperName} requires an array-like table`);
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return [];
   }
+
+  const numericKeys: number[] = [];
+  for (const key of keys) {
+    if (!/^[1-9]\d*$/.test(key)) {
+      throw new Error(`${helperName} requires an array-like table`);
+    }
+    numericKeys.push(Number.parseInt(key, 10));
+  }
+  numericKeys.sort((a, b) => a - b);
 
   const out: unknown[] = [];
   for (let index = 0; index < numericKeys.length; index++) {

@@ -25,6 +25,21 @@ interface CliReporterIo {
   clearInterval?: (id: IntervalId) => void;
 }
 
+const SHARED_ENCODER = new TextEncoder();
+
+function writeAllSync(
+  writer: { writeSync(p: Uint8Array): number },
+  text: string,
+): void {
+  const bytes = SHARED_ENCODER.encode(text);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writer.writeSync(bytes.subarray(offset));
+    if (written <= 0) break;
+    offset += written;
+  }
+}
+
 function formatDuration(durationMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
   const hours = Math.floor(totalSeconds / 3600);
@@ -142,17 +157,21 @@ export class CliReporter {
       ((line: string) => console.error(line));
     this.stdoutLine = (line) => writeStdoutLine(normalizeConsoleText(line));
     this.stdoutRaw = io.writeStdoutRaw ?? ((text) => {
-      Deno.stdout.writeSync(new TextEncoder().encode(text));
+      writeAllSync(Deno.stdout, text);
     });
     this.stderrLine = (line) => writeStderrLine(normalizeConsoleText(line));
     this.stderrRaw = io.writeStderrRaw ?? ((text) => {
-      Deno.stderr.writeSync(new TextEncoder().encode(text));
+      writeAllSync(Deno.stderr, text);
     });
     this.now = io.now ?? (() => Date.now());
     this.scheduleInterval = io.setInterval ??
       ((callback, delayMs) => globalThis.setInterval(callback, delayMs));
     this.cancelInterval = io.clearInterval ??
       ((id) => globalThis.clearInterval(id));
+  }
+
+  dispose(): void {
+    this.stopStartupPulse();
   }
 
   private shouldPrintSummaries(): boolean {
@@ -171,7 +190,9 @@ export class CliReporter {
 
   private clearProgressIfNeeded(): void {
     if (!this.activeProgressLine) return;
-    this.writeProgress("", true);
+    const clearSpaces = " ".repeat(this.activeProgressLine.length);
+    this.stdoutRaw(`\r${clearSpaces}\r`);
+    this.activeProgressLine = "";
   }
 
   private renderStartupPulse(): void {
@@ -270,11 +291,13 @@ export class CliReporter {
     const stageKey = `${event.stageIdentifier}:${event.stageIndex}:${
       event.total ?? 0
     }`;
+    const isCompleted = event.total !== undefined &&
+      event.current >= event.total;
     if (
       this.activeProgressLine &&
       stageKey === this.progressStageKey &&
       now - this.lastProgressRender < 100 &&
-      event.current < (event.total ?? event.current)
+      !isCompleted
     ) {
       return;
     }
@@ -294,20 +317,22 @@ export class CliReporter {
     const progressSummary = event.total !== undefined
       ? `${event.current}/${event.total}`
       : `${event.current}`;
-    const line =
-      `[${event.stageIdentifier}] ${progressSummary}  warnings=${event.warningsSoFar}  ${elapsed}  ${this.progressBar.get()}`;
 
-    this.writeProgress(line, false);
-    this.lastProgressRender = now;
-
-    if (event.total !== undefined && event.current >= event.total) {
+    if (isCompleted) {
       this.writeProgress(
         `[${event.stageIdentifier}] ${progressSummary}  warnings=${event.warningsSoFar}  ${elapsed}  complete`,
         true,
       );
       this.progressStageKey = "";
       this.progressBar = undefined;
+      this.lastProgressRender = now;
+      return;
     }
+
+    const line =
+      `[${event.stageIdentifier}] ${progressSummary}  warnings=${event.warningsSoFar}  ${elapsed}  ${this.progressBar.get()}`;
+    this.writeProgress(line, false);
+    this.lastProgressRender = now;
   }
 
   printWarnings(warnings: StageExecutionWarning[]): void {
@@ -339,8 +364,15 @@ export class CliReporter {
 
   onThoughts(thoughts: string): void {
     if (!this.options.showThoughts || !thoughts.trim()) return;
+    if (this.options.consoleMode === "quiet") return;
     this.stopStartupPulse();
     this.clearProgressIfNeeded();
+    if (this.options.consoleMode === "full") {
+      // Keep stdout strictly valid JSON in --console full mode.
+      this.stderrLine("Model thoughts:");
+      this.stderrLine(thoughts);
+      return;
+    }
     this.stdoutLine("Model thoughts:");
     this.stdoutLine(thoughts);
   }
@@ -360,9 +392,9 @@ export class CliReporter {
       warningRatePct: number;
     }>;
   }): void {
-    if (!this.shouldPrintSummaries()) return;
     this.stopStartupPulse();
     this.clearProgressIfNeeded();
+    if (!this.shouldPrintSummaries()) return;
     this.stdoutLine("Done");
     this.stdoutLine(`output=${input.outputJsonlPath}`);
     this.stdoutLine(`report=${input.reportPath}`);
@@ -386,17 +418,19 @@ export class CliReporter {
     reportPath: string;
     durationMs: number;
     hint?: string;
+    label?: string;
   }): void {
     this.stopStartupPulse();
     this.clearProgressIfNeeded();
     if (this.options.consoleMode === "full") return;
+    const label = input.label ?? "Failed";
     if (this.options.consoleMode === "quiet") {
-      this.stderrLine("Failed");
+      this.stderrLine(label);
       this.stderrLine(`report=${input.reportPath}`);
       return;
     }
 
-    this.stderrLine("Failed");
+    this.stderrLine(label);
     this.stderrLine(`errorType=${input.errorType}`);
     if (input.hint?.trim()) {
       this.stderrLine(`hint=${input.hint.trim()}`);

@@ -25,7 +25,7 @@ This will:
 
 ## Options
 
-- `--help` prints usage and exits.
+- `--help` prints usage to stdout and exits `0`.
 
 ### Model and Endpoint
 
@@ -74,9 +74,10 @@ Behavior:
 - `--checkpoint-every` must be an integer `>= 1`
 - `--checkpoint-every` writes checkpoint metadata during streaming runs
 - checkpoint path defaults to `<output-dir>/<workflow-name>.checkpoint.json`
-- if `--resume` is provided, that path is loaded as checkpoint input
-- `--resume` also reuses the same path for checkpoint writes when checkpoint
-  writing is enabled
+- if `--resume` is provided, that path is loaded as checkpoint input and
+  checkpoint updates continue to be written even without `--checkpoint-every`
+- passing `--resume` or `--checkpoint-every` on a non-streaming workflow fails
+  fast rather than silently ignoring checkpoints
 - resume validates the checkpoint's recorded output JSONL path against the
   current resolved output path before appending, so changing `--output-dir` or
   workflow output settings between runs fails instead of writing a partial tail
@@ -87,8 +88,7 @@ Streaming note:
 - resume/checkpoint behavior is currently designed for streaming-compatible
   `record_transform` runs
 - streaming-compatible means: single-stage `record_transform` +
-  `conversation_rewrite` + input source `pipeline_input`
-- if that shape is not met, Datagen runs the normal eager path
+  `conversation_rewrite` + `pipeline.input` (without `when` gating)
 - delegated child workflows (`workflow_delegate`) always run eager in v1
 
 ### Context Injection
@@ -143,7 +143,7 @@ Useful for scripting.
 
 #### `full`
 
-Prints the full JSON report to stdout or stderr.
+Prints the full JSON report to `stdout` on success, or to `stderr` on failure.
 
 This is the closest behavior to the old verbose mode.
 
@@ -169,7 +169,8 @@ Progress behavior:
 
 By default, model reasoning/thought output is suppressed in terminal output.
 
-Use this flag if you explicitly want it printed during the run.
+Use this flag if you explicitly want it printed during the run (`stderr` in
+`--console full`, suppressed in `--console quiet`, `stdout` otherwise).
 
 This flag only affects terminal display. It does not request reasoning mode from
 the model. Request-side reasoning transport is controlled by workflow
@@ -237,7 +238,9 @@ For `HTTP-Referer` and `X-Title`:
 
 1. `--endpoint`
 2. workflow `endpoint`
-3. `DATAGEN_OPENAI_ENDPOINT`
+3. For `provider: openai`: `DATAGEN_OPENAI_ENDPOINT` (or `OLLAMA_HOST` when
+   applicable); for `provider: ollama`: `DATAGEN_OLLAMA_ENDPOINT` or
+   `OLLAMA_HOST`
 4. default `http://localhost:11434/`
 
 ## Common Commands

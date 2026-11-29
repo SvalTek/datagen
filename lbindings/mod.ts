@@ -19,6 +19,7 @@ export function createBindings(
   host: StageBindingContext,
   diagnostics: LuaDiagnostics,
   llmRequest?: ExecuteLuaStageInput["llmRequest"],
+  abortSignal?: AbortSignal,
 ): LuaBindingFactory[] {
   return [
     (ctx) => new DiagnosticsBindings(ctx, diagnostics),
@@ -30,6 +31,6 @@ export function createBindings(
     (ctx) => new TextBindings(ctx),
     (ctx) => new RegexBindings(ctx),
     (ctx) => new PromptBindings(ctx),
-    (ctx) => new LlmBindings(ctx, llmRequest),
+    (ctx) => new LlmBindings(ctx, llmRequest, abortSignal),
   ];
 }

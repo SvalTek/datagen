@@ -33,11 +33,21 @@ loop remains authoritative.
 
 ## Providers
 
-- `openai` means any OpenAI-compatible API. Endpoints are normalized to `/v1`.
-- `ollama` uses `ollama-ai-provider-v2`. Endpoints are normalized to `/api`.
+- `openai` means any OpenAI-compatible API. Endpoints are normalized to `/v1` by
+  default while preserving explicit non-`/v1` API paths (such as
+  `/v1beta/openai` or `/v4`) and query parameters, stripping trailing
+  `/chat/completions` or `/chat` segments.
+- `ollama` uses `ollama-ai-provider-v2`. Endpoints are normalized to `/api`
+  preserving query parameters, forwarding `apiKey` as an `Authorization: Bearer`
+  header, and mapping `max_tokens`, `temperature`, and `top_p` into Ollama
+  options.
+- `reasoningMode: "off"` omits all reasoning/vendor keys;
+  `reasoningMode: "openai"` forwards top-level `reasoning: { enabled }`.
 
 The model factory forwards standard sampling settings through Vibes
-`modelSettings` and backend-specific options through AI SDK provider options.
+`modelSettings` and backend-specific options through AI SDK provider options,
+and `LlmRequestBase` supports `abortSignal` and `timeoutMs` alongside recursive
+`isAuthorizationError` classification.
 
 ## Structured output
 
@@ -54,9 +64,9 @@ Provider termination reasons are retained as `finishReason` and
 `rawFinishReason` in run metadata. A response ending with `length` throws
 `LlmTruncatedOutputError`, carrying the partial output and usage metadata,
 before it can be accepted as text or structured output. This also applies to
-streaming. Iter and conversation-rewrite stages can retry these failures when
-correction retries are enabled. An exhausted rewrite preserves its original turn
-and emits a `model_output_truncated` warning.
+streaming. Batch, iter, and conversation-rewrite stages can retry these failures
+when correction retries are enabled. An exhausted rewrite preserves its original
+turn and emits a `model_output_truncated` warning.
 
 ## Metadata and history
 
@@ -78,12 +88,14 @@ on every non-streamed run in practice, because Datagen builds every Agent with
 - the agent's standing operating contract as Agent instructions
 - structured source, synthetic, or generated message history
 - a final user prompt carrying `<context>`, `<examples>`, `<rules>`,
-  `<instructions>`, `<previous_attempt>`, and ending with the current input or
-  target
+  `<instructions>`, `<previous_attempt>`, and ending with `<input>` or
+  `<target_turn>`
 
 `generated_history.ts` retains full successful Vibes result messages only when
-`includeHistory` is enabled. Vibes trims them to `maxHistoryTokens`, half the
-resolved `numCtx`, or `4096`. Controllers are scoped to one stage execution.
+`includeHistory` is enabled. `trimHistoryPreservingCurrentTurn` trims history to
+`maxHistoryTokens`, half the resolved `numCtx`, or `4096`, always preserving
+system messages and the current user prompt while avoiding orphaned leading
+assistant turns; stored history per controller is capped at 200 messages.
 `priorTurns` additionally bounds the accumulated history sent on every call,
 including an explicit zero to send no historical messages. Stage-generation
 retries commit history only after parsing and validation succeed. Lua text,

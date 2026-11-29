@@ -34,12 +34,18 @@ export function compileLuaRegex(
   }
 }
 
+const utf8Encoder = new TextEncoder();
+
 export function regexMatchToObject(
   match: RegExpExecArray,
 ): Record<string, unknown> {
+  const utf16Index = match.index ?? 0;
+  const byteOffset = typeof match.input === "string"
+    ? utf8Encoder.encode(match.input.slice(0, utf16Index)).length
+    : utf16Index;
   return {
     value: match[0],
-    index: (match.index ?? 0) + 1,
+    index: byteOffset + 1,
     captures: match.slice(1).map((value) => value ?? null),
     groups: match.groups ? { ...match.groups } : {},
   };

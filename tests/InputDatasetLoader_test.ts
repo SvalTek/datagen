@@ -6,6 +6,7 @@ import {
   InputDatasetRemapError,
   InputDatasetValidationError,
   loadInputDataset,
+  streamInputDataset,
 } from "../lib/InputDatasetLoader.ts";
 
 Deno.test("inferInputFormat resolves json and jsonl from file extension", () => {
@@ -266,6 +267,34 @@ Deno.test({
           }),
         InputDatasetRemapError,
       );
+    } finally {
+      await Deno.remove(filePath).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "streamInputDataset and countInputDatasetRecords honor limit: 0 and strip UTF-8 BOM",
+  permissions: { read: true, write: true },
+  async fn() {
+    const filePath = await Deno.makeTempFile({ suffix: ".jsonl" });
+    try {
+      await Deno.writeTextFile(filePath, '\uFEFF{"id":1}\n{"id":2}\n');
+      assertEquals(
+        await countInputDatasetRecords({ path: filePath, limit: 0 }),
+        0,
+      );
+      const streamedZero: unknown[] = [];
+      for await (
+        const rec of streamInputDataset({ path: filePath, limit: 0 })
+      ) {
+        streamedZero.push(rec);
+      }
+      assertEquals(streamedZero, []);
+
+      const loaded = await loadInputDataset({ path: filePath });
+      assertEquals(loaded.records, [{ id: 1 }, { id: 2 }]);
     } finally {
       await Deno.remove(filePath).catch(() => {});
     }

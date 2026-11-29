@@ -10,7 +10,7 @@ import { type AgentRunResult, toAgentRunResult } from "./agent_result.ts";
 export const CONVERSATION_REWRITE_SYSTEM = [
   "You rewrite one target turn in a Datagen conversation record.",
   "The request is provided in tagged blocks in the following user message:",
-  "<instructions>, <rules>, <examples>, and <target_turn>.",
+  "<context>, <examples>, <rules>, <instructions>, <previous_attempt>, and <target_turn>.",
   "Earlier source conversation turns are supplied as real chat messages before that",
   "message; <target_turn> is the turn you must rewrite.",
   "Follow the <instructions> block; it defines the task and the required output.",
@@ -26,8 +26,11 @@ export interface ConversationRewriteInput {
   systemPrompt?: string;
   instructions?: string;
   messageHistory?: ModelMessage[];
+  historyTokenBudget?: number;
   settings?: CompletionSettings;
   coordinates?: LlmCallCoordinates;
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export class ConversationRewriteAgent {
@@ -47,8 +50,11 @@ export class ConversationRewriteAgent {
         systemPrompt: input.systemPrompt,
         instructions: input.instructions,
         messageHistory: input.messageHistory,
+        historyTokenBudget: input.historyTokenBudget,
         settings: input.settings,
         coordinates: input.coordinates,
+        abortSignal: input.abortSignal,
+        timeoutMs: input.timeoutMs,
       }),
     );
   }
@@ -65,8 +71,11 @@ export class ConversationRewriteAgent {
         systemPrompt: input.systemPrompt,
         instructions: input.instructions,
         messageHistory: input.messageHistory,
+        historyTokenBudget: input.historyTokenBudget,
         settings: input.settings,
         coordinates: input.coordinates,
+        abortSignal: input.abortSignal,
+        timeoutMs: input.timeoutMs,
       }, onToken),
     );
   }

@@ -6,6 +6,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+export function isEmptyPlainObject(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length === 0;
+}
+
+export function isLuaTruthy(value: unknown): boolean {
+  return value !== false && value !== null && value !== undefined;
+}
+
 export function validateSerializable(
   value: unknown,
   path = "$",
@@ -68,6 +76,10 @@ export function requireType(
   expectedType: string,
   message?: string,
 ): unknown {
+  // An empty Lua table `{}` marshals as `{}` in JS.
+  if (expectedType === "array" && isEmptyPlainObject(value)) {
+    return [];
+  }
   if (valueType(value) !== expectedType) {
     throw new Error(
       message ?? `Expected ${expectedType}, got ${valueType(value)}`,

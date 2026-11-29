@@ -26,7 +26,7 @@
   covering pipeline, task, stage, model configuration, dataset, and output
   definitions
 - Pipeline loading and strict schema validation via `lib/PipelineLoader.ts`
-- Stage validation engine `lib/StageValidator.ts` with 17 rule kinds, scoped
+- Stage validation engine `lib/StageValidator.ts` with 18 rule kinds, scoped
   pattern matching, and similarity checks
 - Workflow orchestration runtime `lib/WorkflowRuntime.ts` with streaming
   checkpoint/resume and depth-limited delegation
@@ -136,8 +136,31 @@
   of them. Previously `toolMetadata` was hardcoded to `{}` and the other two
   vanished, so `llmRunsByStage` entries silently differed in shape depending on
   whether a call streamed
+- Stabilization & cleanup sprint across the full stack:
+  - LLM subsystem: cleaned `reasoningMode` (`off` omits vendor keys; `openai`
+    forwards top-level `reasoning: { enabled }`), preserved custom API paths and
+    query strings in endpoint normalization, wired `abortSignal` / `timeoutMs`,
+    fixed streaming error propagation, replaced Vibes history trimming with
+    `trimHistoryPreservingCurrentTurn` (capped at 200 stored messages), and
+    wrapped non-target prompt inputs in `<input>` blocks
+  - Schema & data: eliminated duplicate interfaces in `structures/TaskSchema.ts`
+    via `z.infer` + shared `ConstrainSchemaNodeSchema`, enforced strict rule
+    schemas, resolved stage key uniqueness, mode/field coherence, and removed
+    dead `stage.metadata`
+  - Engine, rewrite, runtime & CLI: added `batch` `stage.retry` support,
+    decomposed `StageExecutionEngine` handlers, introduced `lib/RunUtils.ts`,
+    switched `rewriteConversationRecord` to `RewriteConversationRecordInput`,
+    propagated real `stageIndex` and `abortSignal`, made checkpoints/reconcile
+    atomic, rejected `--resume` / `--checkpoint-every` on non-streaming
+    workflows, and routed `--help` to stdout and full-mode errors/thoughts to
+    stderr
+  - Lua runtime & bindings: fixed `Regex.match` 1-based UTF-8 byte indexing,
+    object prototype pollution guards, empty `{}` list coercion, constant
+    `exampleOffset` across retries, and upgrade `@std/*` imports to JSR `^1`
 
 ### Removed
+
+- Dead `stage.metadata` schema field (nothing in the runtime consumed it)
 
 - Automatic JSON parsing of unconstrained stage output. A stage without
   `constrain` now returns the model's text as-is; declare `constrain` when
@@ -154,6 +177,9 @@
 
 ### Security
 
-- Lua script execution from YAML pipelines — currently runs with no sandboxing
-- Nunjucks template rendering without sandboxing
-- Pipeline YAML imports resolve local files with no path traversal protection
+- Lua sandbox hardened (`debug`, `io`, `dofile`, `loadfile`, `package.loadlib`,
+  `os.execute`, and `os.exit` stripped on init; host context isolated with
+  `structuredClone`) and `lua.filePath` restricted to workflow directory
+- Nunjucks `FileSystemLoader` disabled (`new nunjucks.Environment([], ...)`)
+- Prototype-pollution key guards (`__proto__`, `constructor`, `prototype`) in
+  `ObjectPath` and Lua `Object.merge`

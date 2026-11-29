@@ -99,8 +99,6 @@ stages:
     retry:
       enabled: true
       maxAttempts: 2
-    metadata:
-      tag: demo
 ```
 
 ## Top-Level Fields
@@ -206,11 +204,13 @@ Default when omitted:
 
 - `off`
 
-Datagen keeps this field as a provider-compatibility switch. `off` sends several
-best-effort suppression hints used by local/OpenAI-compatible backends; `think`
-uses a `think` payload flag; `openai` sends a reasoning object in `extra_body`.
-Strict hosted providers may ignore or reject nonstandard fields, so prefer the
-mode that matches the target backend.
+Datagen uses this field to select transport-level reasoning payloads:
+
+- `off` (default): omits all reasoning and vendor keys cleanly.
+- `think`: forwards `think` boolean (`true` / `false`) in provider options.
+- `openai`: forwards top-level `reasoning: { enabled }` (no `extra_body`).
+
+Prefer the mode matching your target backend.
 
 ### `reasoningEffort`
 
@@ -680,7 +680,7 @@ continuity exclusively from preceding turns in the source dataset.
 This is distinct from:
 
 - `context`, which is authored non-conversational guidance
-- `examples`, which are task demonstrations in Agent instructions
+- `examples`, which render as `<examples>` in the final user prompt
 - source dataset history supplied by `conversation_rewrite`
 - generated Agent history controlled by `includeHistory`
 
@@ -924,7 +924,9 @@ Example valid paths:
 - `llmRunsByStage.seed.totals.requests`
 
 If a stage is skipped by `when`, downstream stages that depend on it are marked
-as blocked.
+as blocked. When `when.strict: true` is set and `when.path` does not exist,
+execution fails cleanly with a structured failed-stage report entry rather than
+skipping.
 
 ### `parallelism`
 
@@ -1063,7 +1065,8 @@ Fields:
   - read path from parent `{ initialContext, outputsByStage }`
 - `inputAs` optional, default `initial_context`
   - `initial_context`
-  - `pipeline_input` (mapped value must be an array)
+  - `pipeline_input` (mapped value must be an array; skips loading the child's
+    `pipeline.input` dataset from disk)
 - `outputFrom` optional, default `final_stage_output`
   - `final_stage_output`
   - `stage_key`
@@ -1233,8 +1236,12 @@ retry:
 
 Current scope:
 
+- `batch`
 - `iter`
 - `record_transform`
+
+(`retry` is rejected by schema validation on `lua` and `workflow_delegate`
+stages.)
 
 Behavior:
 
@@ -1244,12 +1251,6 @@ Behavior:
 - `maxAttempts` counts the initial attempt
 - when `enabled: true` and `maxAttempts` is omitted, the default is `2`
 - retry feedback includes the failure reason and any validator hints
-
-### `metadata`
-
-Optional free-form object.
-
-Copied through as stage metadata. Datagen does not interpret it.
 
 ## Validator Reference
 

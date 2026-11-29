@@ -58,52 +58,36 @@ migration paths, not obvious deletions.
 - **Cleanup risk:** This is a pragmatic v1 constraint. Broadening it requires a
   real durable execution model, not just loosening the condition.
 
-### Resume appends output purely when `--resume` exists
+### Checkpoint and resume consistency checks
 
-- **Where:** `appendOutput: Boolean(input.overrides.resumePath)` at
-  `lib/WorkflowRuntime.ts:983`.
-- **What looks weird:** Resume mode appends to the output file without verifying
-  that the existing file corresponds to the checkpoint/output path.
-- **Likely purpose:** Continue a partially completed JSONL output after
-  interruption.
-- **Cleanup risk:** Easy to duplicate or mix outputs if the checkpoint/output
-  file was moved or edited. Checkpoint contains `outputJsonlPath`, but the
-  current append decision does not appear to enforce it.
+- **Where:** `lib/WorkflowRuntime.ts`.
+- **Current behavior:** Checkpoints validate canonical workflow path, stage
+  identifier, input path, and output JSONL path, reconcile existing JSONL rows
+  to the checkpoint offset atomically, and continue writing checkpoints even
+  when `--checkpoint-every` is omitted on `--resume`. Passing `--resume` or
+  `--checkpoint-every` on non-streaming workflows fails fast.
 
 ### Checkpoint writes are tied to processed record count
 
-- **Where:** `writeRunCheckpoint` calls around `lib/WorkflowRuntime.ts:499` and
-  `lib/WorkflowRuntime.ts:519`.
-- **What looks weird:** The checkpoint records
-  `nextRecordOffset = checkpointBaseOffset + processedCount`.
-- **Likely purpose:** Simple JSONL offset resume.
-- **Cleanup risk:** This assumes one output record per input record and ordered,
-  non-skipped processing. That is currently true for the streaming rewrite path,
-  but should remain explicit if generalized.
+- **Where:** `writeRunCheckpoint` in `lib/WorkflowRuntime.ts`.
+- **What it stores:** `nextRecordOffset = checkpointBaseOffset + processedCount`
+  plus `llmRunsByStage`.
+- **Assumption:** Assumes one output record per input record and ordered
+  processing on the streaming rewrite path.
 
 ### Delegated workflows are deliberately sandboxed from parent runtime features
 
-- **Where:** delegation setup around `lib/WorkflowRuntime.ts:865`, with child
-  overrides at `lib/WorkflowRuntime.ts:883` and `allowStreaming: false`,
-  `writeArtifacts: false` at `lib/WorkflowRuntime.ts:916`.
-- **What looks weird:** Child workflows run without artifacts, without
-  streaming, and with limited CLI inheritance by default.
+- **Where:** delegation setup in `lib/WorkflowRuntime.ts`, with
+  `allowStreaming: false` and `writeArtifacts: false`.
 - **Likely purpose:** Prevent nested runs from writing files, resuming, or
   inheriting unrelated CLI options accidentally.
-- **Cleanup risk:** This is a good safety boundary, but the behavior is easy to
-  miss. If users expect child reports/artifacts, make it configurable rather
-  than changing default behavior.
 
-### Failure report path is reconstructed after load failures
+### Shared path & error utilities (`lib/RunUtils.ts`)
 
-- **Where:** `main.ts:669` through `main.ts:697`.
-- **What looks weird:** On errors, `main.ts` may reload the pipeline just to
-  find name/outputDir, then falls back to path-derived naming.
-- **Likely purpose:** Always write a report file, even when the first run failed
-  early.
-- **Cleanup risk:** Re-loading can fail differently or repeat file IO. Probably
-  fine, but a central "resolve run paths" helper would reduce duplication with
-  `WorkflowRuntime`.
+- **Where:** `lib/RunUtils.ts` shared by `main.ts` and `lib/WorkflowRuntime.ts`.
+- **Current behavior:** Single implementation of `toErrorDetail`,
+  `stringifyJson`, `ensureParentDir`, and `resolveTaskName` (no longer
+  duplicated).
 
 ## Stage Engine Behavior That May Surprise Future Refactors
 
@@ -118,15 +102,12 @@ migration paths, not obvious deletions.
 - **Cleanup risk:** This is important compatibility behavior. A DAG cleanup must
   keep this or require a schema version migration.
 
-### Missing `when` paths silently skip stages
+### Missing `when` paths silently skip stages unless `strict: true`
 
-- **Where:** `evaluateStageWhen` at `lib/StageExecutionEngine.ts:293`.
-- **What looks weird:** Path lookup failures return `false` rather than an
-  error.
-- **Likely purpose:** Optional branches should skip when upstream flags are
-  absent.
-- **Cleanup risk:** This can hide misspelled paths. Consider an optional strict
-  mode or warning.
+- **Where:** `evaluateStageWhen` in `lib/StageExecutionEngine.ts`.
+- **Behavior:** Path lookup misses skip by default; `when.strict: true` returns
+  a structured failed-stage result (`stageExecutionError`) with the stage
+  failure reported cleanly.
 
 ### `runWithConcurrency` stops scheduling after first error, but in-flight work may finish
 
@@ -199,16 +180,12 @@ migration paths, not obvious deletions.
 - This entry is retained only to explain the older cleanup concern; it is not a
   description of current code or an outstanding deletion.
 
-### Lua turn preprocess/postprocess are embedded fake stages
+### Lua turn preprocess/postprocess use `runTurnLuaHook`
 
-- **Where:** `preprocessTurn` at `lib/ConversationRewrite.ts:114`,
-  `postprocessTurn` at `lib/ConversationRewrite.ts:225`.
-- **What looks weird:** Turn hooks are converted into temporary `StageInput`
-  objects with `stageIndex: -1`.
-- **Likely purpose:** Reuse the Lua runtime for per-turn hooks without adding a
-  separate hook executor.
-- **Cleanup risk:** `stageIndex: -1` may leak into debug/trace assumptions. A
-  first-class hook execution type would be cleaner.
+- **Where:** `runTurnLuaHook` in `lib/ConversationRewrite.ts`.
+- **Behavior:** Executes `turnPreprocess` and `turnPostprocess` hooks using the
+  caller's real `stageIndex` and threads `abortSignal` cleanly without
+  clobbering unrelated `content` properties when `contentField !== "content"`.
 
 ### Validation uses synthetic `content` regardless of configured content field
 
@@ -256,134 +233,38 @@ migration paths, not obvious deletions.
   not the user's script. If debugging Lua gets harder, source mapping or clearer
   error decoration would help.
 
-### Runtime defaults are conservative but bridge-specific
+### Hardened Lua sandbox & modular bindings
 
-- **Where:** `LUA_RUNTIME_DEFAULTS` at `lib/LuaStageRuntime.ts:86`.
-- **What looks weird:** `openStandardLibs: false`, `injectObjects: true`,
-  `enableProxy: true`, timeout defaults, and allocation tracing flags are all
-  bridge-specific.
-- **Likely purpose:** Keep Lua scripts constrained while still letting them
-  interact with JS objects.
-- **Cleanup risk:** Changing these defaults can break examples and security
-  expectations.
+- **Where:** `lib/LuaStageRuntime.ts` and `lbindings/*.ts`.
+- **Behavior:** `LUA_HARDEN_SANDBOX_SCRIPT` strips `debug`, `io`, `dofile`,
+  `loadfile`, `package.loadlib`, `os.execute`, and `os.exit` after init, clones
+  context via `structuredClone`, and delegates namespaces through `lbindings/`.
 
-### Lua helper layer is a large embedded standard library
+### Remote pinned commit for `LuaBridge`
 
-- **Where:** `datagenBinding` starts around `lib/LuaStageRuntime.ts:663`.
-- **What looks weird:** Many collection/text/json/path/telemetry helpers live
-  inline in one large function.
-- **Likely purpose:** Make Lua stages practical without requiring standard libs
-  or user-written boilerplate.
-- **Cleanup risk:** This is hard to maintain in-place. Good candidate to split
-  into modules, but keep behavior identical because docs/examples depend on it.
+- **Where:** `deno.jsonc` import `"LuaBridge"` (pinned to commit hash
+  `a684a62...`).
+- **Status:** Pinned immutably in `deno.jsonc`; keep standard library imports on
+  `jsr:@std/*@^1`.
 
-### Lua array handling expects contiguous 1-based tables
+### `lib/ObjectPath.ts`: dot-path utilities without arrays or escaped dots
 
-- **Where:** `coerceList` at `lib/LuaStageRuntime.ts:321`.
-- **What looks weird:** Object-like tables with numeric keys are accepted only
-  if keys are contiguous from 1.
-- **Likely purpose:** Bridge Lua arrays to JS arrays predictably.
-- **Cleanup risk:** Sparse Lua tables fail. That is probably correct, but error
-  messages/docs should make it explicit.
+- **Where:** `lib/ObjectPath.ts`, shared by schema validators, remappers, and
+  Lua `Object` helpers.
+- **Behavior:** Simple `.` object-key traversal blocking `__proto__`,
+  `constructor`, and `prototype` segments with `Object.hasOwn` guards.
 
-### `Datagen.fromJson` is stricter than model JSON parsing
+### `lib/TextTemplate.ts`: callable async template engine
 
-- **Where:** `Datagen.fromJson` at `lib/LuaStageRuntime.ts:961`; model parsing
-  helper at `lib/LuaStageRuntime.ts:488`.
-- **What looks weird:** Lua `fromJson` uses plain `JSON.parse`, while LLM object
-  parsing uses `parseModelJson`.
-- **Likely purpose:** User-provided JSON helper is strict; model-output helper
-  is lenient.
-- **Cleanup risk:** Good distinction, but docs should make it clear.
+- **Where:** `lib/TextTemplate.ts`, used by `lbindings/prompt.ts`
+  (`Prompt.render`).
+- **Behavior:** Single-pass tokenizer supporting `{name}`, `$N`, and `${...}`,
+  async values, callable proxies, and CRLF-safe edge trimming.
 
-## Input Loading / Path Handling
+### `Taskfile.yml`
 
-### JSONL lines are trimmed before parsing
-
-- **Where:** `readNonEmptyLines` at `lib/InputDatasetLoader.ts:34`, in-memory
-  JSONL parsing around `lib/InputDatasetLoader.ts:120`.
-- **What looks weird:** Lines are trimmed, and blank lines skipped.
-- **Likely purpose:** Tolerate common JSONL formatting.
-- **Cleanup risk:** Leading/trailing whitespace outside JSON is insignificant,
-  so this is fine. Blank line skipping may hide malformed datasets if strict
-  JSONL is desired.
-
-### `readMode=stream` is not general streaming
-
-- **Where:** `streamInputDataset` at `lib/InputDatasetLoader.ts:183`; validation
-  message at `lib/InputDatasetLoader.ts:189`.
-- **What looks weird:** Streaming only supports JSONL, and non-stream runtime
-  paths may still fully load JSONL unless `readMode` is set.
-- **Likely purpose:** Make large JSONL rewrite jobs possible without changing
-  normal array-based execution.
-- **Cleanup risk:** Naming may imply all workflows stream. Runtime constraints
-  in `WorkflowRuntime` are the real limiter.
-
-### Dot-path utilities do not support arrays or escaped dots
-
-- **Where:** `lib/ObjectPath.ts:1` and similar duplicated helpers in
-  `InputDatasetRemapper` / `LuaStageRuntime`.
-- **What looks weird:** Paths are simple `.` splits; arrays are not traversable
-  by index; keys containing dots cannot be addressed.
-- **Likely purpose:** Keep pipeline paths simple.
-- **Cleanup risk:** If datasets need array addressing, replace this with one
-  shared path parser and migrate docs/tests carefully.
-
-### Path setter behavior is duplicated with different creation semantics
-
-- **Where:** strict setter in `lib/ObjectPath.ts:21`, create-if-missing setter
-  in `lib/InputDatasetRemapper.ts:18`, another create/delete implementation in
-  `lib/LuaStageRuntime.ts:396`.
-- **What looks weird:** Three path implementations differ subtly.
-- **Likely purpose:** Different call sites needed strict update vs remap
-  creation vs Lua convenience helpers.
-- **Cleanup risk:** Good refactor target. Extract a path module with explicit
-  `strict` vs `create` modes.
-
-## Smaller Cleanup Candidates
-
-### `lib/TextTemplate.ts` is a callable class via `Proxy`
-
-- **Where:** class starts at `lib/TextTemplate.ts:22`, proxy at
-  `lib/TextTemplate.ts:41`, `toString` throws at `lib/TextTemplate.ts:99`.
-- **What looks weird:** `TextTemplate` extends `Function`, returns a proxy from
-  the constructor, and throws on string coercion while `Symbol.toPrimitive`
-  returns the template.
-- **Likely purpose:** Allow `await template(args)` syntax and avoid accidental
-  sync rendering of async placeholders.
-- **Cleanup risk:** Clever but nonstandard. Make coercion behavior consistent.
-  The trailing example block is deliberate documentation of the syntax and
-  chaining for humans — do not trim it.
-- **Current status:** orphaned. `LuaStageRuntime` no longer imports it; a
-  private, reduced copy of the render loop was inlined instead, which silently
-  dropped async value resolution and callable arg functions. See the local
-  `TODO.md` for the full timeline and rebind plan.
-- **Not Nunjucks.** `CHANGELOG.md` and `docs/architecture/overview.md` describe
-  this module as Nunjucks-based; that is wrong and is plausibly why it looked
-  redundant. Nunjucks lives in `lib/StageTemplate.ts`. This is a `{placeholder}`
-  and `$N` engine.
-
-### `Taskfile.yml` has starter-template leftovers
-
-- **Where:** `Taskfile.yml`.
-- **What looks weird:** `GREETING: Hello, World!` appears unused; install
-  command has a double space before `--config`.
-- **Likely purpose:** New task runner convenience file, probably copied from a
-  starter.
-- **Cleanup risk:** Low. Remove unused var and tidy command.
-
-### Remote raw GitHub import for `LuaBridge`
-
-- **Where:** `deno.jsonc` import
-  `"LuaBridge": "https://raw.githubusercontent.com/Therosin/WebLuaBridge/refs/heads/develop/mod.ts"`.
-- **What looks weird:** Dependency is pinned to a branch ref, not a tag or
-  immutable commit.
-- **Likely purpose:** Consume an in-development bridge directly.
-- **Cleanup risk:** Builds can change when the branch changes. Prefer a tag,
-  commit SHA, JSR package, or vendored dependency before stabilization.
-- **Note:** The Bridge runtime is owned by the same developer and appears
-  stable, so this is not a high risk, but it is unusual for a project
-  dependency.
+- **Where:** `Taskfile.yml` (`task install`, `task uninstall`,
+  `task reinstall`).
 
 ## Suggested Cleanup Order
 

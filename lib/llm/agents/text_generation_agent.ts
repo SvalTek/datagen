@@ -10,7 +10,7 @@ import { type AgentRunResult, toAgentRunResult } from "./agent_result.ts";
 export const TEXT_GENERATION_SYSTEM = [
   "You execute one generation request for a Datagen workflow.",
   "The request is provided in tagged blocks in the following user message:",
-  "<instructions>, <rules>, <examples>, and <input>.",
+  "<context>, <examples>, <rules>, <instructions>, <previous_attempt>, and <input>.",
   "<input> is the current turn for this call. Follow the <instructions> block; it",
   "defines the task and the required output.",
 ].join("\n");
@@ -26,6 +26,8 @@ export interface TextGenerationInput {
   historyTokenBudget?: number;
   settings?: CompletionSettings;
   coordinates?: LlmCallCoordinates;
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export class TextGenerationAgent {
@@ -39,7 +41,15 @@ export class TextGenerationAgent {
       await this.executor.runTextForAgent({
         agent: "text-generation",
         model: this.model,
-        ...input,
+        prompt: input.prompt,
+        systemPrompt: input.systemPrompt,
+        instructions: input.instructions,
+        messageHistory: input.messageHistory,
+        historyTokenBudget: input.historyTokenBudget,
+        settings: input.settings,
+        coordinates: input.coordinates,
+        abortSignal: input.abortSignal,
+        timeoutMs: input.timeoutMs,
       }),
     );
   }
@@ -52,7 +62,15 @@ export class TextGenerationAgent {
       await this.executor.streamTextForAgent({
         agent: "text-generation",
         model: this.model,
-        ...input,
+        prompt: input.prompt,
+        systemPrompt: input.systemPrompt,
+        instructions: input.instructions,
+        messageHistory: input.messageHistory,
+        historyTokenBudget: input.historyTokenBudget,
+        settings: input.settings,
+        coordinates: input.coordinates,
+        abortSignal: input.abortSignal,
+        timeoutMs: input.timeoutMs,
       }, onToken),
     );
   }

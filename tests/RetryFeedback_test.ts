@@ -125,3 +125,34 @@ Deno.test("RetryFeedback formats empty text output failures for rewrite retries"
     "Do not include explanations, markdown, JSON, or extra wrapper text.",
   );
 });
+
+Deno.test("RetryFeedback does not duplicate metrics when two issues share a hint", () => {
+  const text = buildRetryFeedbackAppendix({
+    attempt: 1,
+    maxAttempts: 2,
+    failureKind: "validator_mismatch",
+    reason: "Similarity mismatch",
+    validationIssues: [
+      {
+        kind: "min_similarity_to_ref",
+        message: "Too low 1",
+        hint: "Stay on topic.",
+        similarityScore: 0.2,
+        similarityThreshold: 0.5,
+        similarityDistance: 0.3,
+        similarityStatus: "far",
+      },
+      {
+        kind: "max_similarity_to_path",
+        message: "Too high 2",
+        hint: "Stay on topic.",
+        similarityScore: 0.9,
+        similarityThreshold: 0.7,
+        similarityDistance: 0.2,
+        similarityStatus: "far",
+      },
+    ],
+  });
+  const metricCount = text.match(/similarity_score:/g)?.length ?? 0;
+  assertEquals(metricCount, 1);
+});

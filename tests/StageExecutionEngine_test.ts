@@ -1,9 +1,4 @@
-import {
-  assertEquals,
-  assertExists,
-  assertRejects,
-  assertStringIncludes,
-} from "@std/assert";
+import { assertEquals, assertExists, assertStringIncludes } from "@std/assert";
 import {
   type ChatTransport,
   type ChatTransportPayload,
@@ -112,9 +107,9 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
   const firstPrompt = getUserPrompt(seenPayloads[0]);
   assertEquals(
     firstPrompt.indexOf("<rules>") <
-        firstPrompt.indexOf("<instructions>\nGenerate seed data") &&
-      firstPrompt.indexOf("<instructions>\nGenerate seed data") <
-        firstPrompt.indexOf("Initial Context (JSON):"),
+    firstPrompt.indexOf("<instructions>\nGenerate seed data") &&
+    firstPrompt.indexOf("<instructions>\nGenerate seed data") <
+    firstPrompt.indexOf("Initial Context (JSON):"),
     true,
   );
   assertStringIncludes(
@@ -1323,8 +1318,8 @@ Deno.test("StageExecutionEngine record_transform fails fast on authorization err
   assertEquals(result.failedStage!.error.kind, "model_call_failed");
   assertEquals(result.failedStage!.error.retryable, false);
   assertStringIncludes(result.failedStage!.error.message, "401");
-  assertEquals(result.traces.length, 2);
-  assertEquals(result.traces[1].success, false);
+  assertEquals(result.traces.length, 1);
+  assertEquals(result.traces[0].success, false);
 });
 
 Deno.test("StageExecutionEngine record_transform preserves non-auth model call warnings", async () => {
@@ -2206,7 +2201,7 @@ Deno.test("StageExecutionEngine lua mode executes file scripts relative to workf
       stage: "lua_file",
     });
   } finally {
-    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+    await Deno.remove(tempDir, { recursive: true }).catch(() => { });
   }
 });
 
@@ -2268,7 +2263,7 @@ Deno.test("StageExecutionEngine lua mode records script and stage input in trace
       inputValue: 9,
     });
   } finally {
-    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+    await Deno.remove(tempDir, { recursive: true }).catch(() => { });
   }
 });
 
@@ -3318,24 +3313,24 @@ Deno.test("StageExecutionEngine fails when when.strict is true and path does not
     ),
   });
 
-  await assertRejects(
-    () =>
-      engine.executeStages([
-        { id: "seed", instructions: "Seed data" },
-        {
-          id: "conditional",
-          instructions: "Run when status matches",
-          dependsOn: ["seed"],
-          when: {
-            path: "outputsByStage.seed.misspelled",
-            equals: "done",
-            strict: true,
-          },
-        },
-      ]),
-    Error,
-    "does not exist",
-  );
+  const result = await engine.executeStages([
+    { id: "seed", instructions: "Seed data" },
+    {
+      id: "conditional",
+      instructions: "Run when status matches",
+      dependsOn: ["seed"],
+      when: {
+        path: "outputsByStage.seed.misspelled",
+        equals: "done",
+        strict: true,
+      },
+    },
+  ]);
+
+  assertEquals(result.ok, false);
+  assertExists(result.failedStage);
+  assertEquals(result.failedStage!.stageIdentifier, "conditional");
+  assertStringIncludes(result.failedStage!.error.message, "does not exist");
 });
 
 Deno.test("StageExecutionEngine silently skips when when.strict is not set and path does not exist", async () => {
@@ -3812,4 +3807,175 @@ return {
     requests: 1,
     agent: "stage-generation",
   });
+});
+
+Deno.test("StageExecutionEngine batch mode supports stage.retry", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      ["not json", JSON.stringify({ ok: true, count: 2 })],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([{
+    id: "batch_retry",
+    mode: "batch",
+    instructions: "Return JSON",
+    constrain: {
+      type: "object",
+      shape: {
+        ok: { type: "boolean" },
+        count: { type: "number" },
+      },
+    },
+    retry: { enabled: true, maxAttempts: 2 },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 2);
+  assertEquals(result.outputsByStage.batch_retry, { ok: true, count: 2 });
+  assertEquals(result.traces.length, 2);
+});
+
+Deno.test("StageExecutionEngine iter mode preserves non-iter dependencies alongside current item", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      [
+        JSON.stringify({ tone: "concise" }),
+        JSON.stringify(["alpha"]),
+        JSON.stringify({ rewritten: "alpha-concise" }),
+      ],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([
+    {
+      id: "config",
+      instructions: "Emit config",
+      constrain: {
+        type: "object",
+        shape: { tone: { type: "string" } },
+      },
+    },
+    {
+      id: "items",
+      instructions: "Emit items",
+      dependsOn: ["config"],
+      constrain: {
+        type: "array",
+        items: { type: "string" },
+      },
+    },
+    {
+      id: "refine",
+      mode: "iter",
+      dependsOn: ["config", "items"],
+      instructions: "Refine item",
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  const iterPrompt = getUserPrompt(seenPayloads[2]);
+  assertStringIncludes(iterPrompt, '"tone": "concise"');
+  assertStringIncludes(iterPrompt, '"alpha"');
+});
+
+Deno.test("StageExecutionEngine workflow_delegate extracts outputSelectPath and handles thrown errors", async () => {
+  const throwingEngine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses([], []),
+    runDelegatedWorkflow: () => {
+      throw new Error("delegate exploded");
+    },
+  });
+
+  const failed = await throwingEngine.executeStages(
+    [{
+      id: "sub",
+      mode: "workflow_delegate",
+      instructions: "Run child workflow",
+      delegate: {
+        workflowPath: "./child.yaml",
+        inputFromPath: "initialContext",
+      },
+    }],
+    { value: 1 },
+  );
+  assertEquals(failed.ok, false);
+  assertEquals(failed.failedStage?.error.kind, "delegated_workflow_failed");
+  assertStringIncludes(
+    failed.failedStage?.error.message ?? "",
+    "delegate exploded",
+  );
+
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses([], []),
+    runDelegatedWorkflow: async () => ({
+      ok: true,
+      workflowPath: "./child.yaml",
+      resolvedWorkflowPath: "E:/tmp/child.yaml",
+      durationMs: 5,
+      model: "mock-model",
+      provider: "openai",
+      endpoint: "http://mock.local/",
+      finalStageKey: "judge",
+      result: {
+        ok: true,
+        traces: [],
+        outputsByStage: { judge: { nested: { answer: 42 } } },
+        llmRunsByStage: {},
+        warnings: [],
+        infos: [{
+          stageIdentifier: "child",
+          stageIndex: 0,
+          kind: "custom.note",
+          message: "child info",
+        }],
+        stageStatuses: { judge: "executed" },
+        dependencyGraph: { judge: [] },
+      },
+    }),
+  });
+
+  const okResult = await engine.executeStages(
+    [{
+      id: "sub",
+      mode: "workflow_delegate",
+      instructions: "Run child workflow",
+      delegate: {
+        workflowPath: "./child.yaml",
+        inputFromPath: "initialContext",
+        outputSelectPath: "nested.answer",
+      },
+    }],
+    { value: 1 },
+  );
+  assertEquals(okResult.ok, true);
+  assertEquals(okResult.outputsByStage.sub, 42);
+  assertEquals(okResult.infos?.length, 1);
+});
+
+Deno.test("StageExecutionEngine honors AbortSignal and stops with interrupted error", async () => {
+  const controller = new AbortController();
+  controller.abort(new Error("user cancelled"));
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses([JSON.stringify({ ok: true })], []),
+  });
+
+  const result = await engine.executeStages(
+    [{ id: "seed", instructions: "Seed" }],
+    undefined,
+    undefined,
+    controller.signal,
+  );
+
+  assertEquals(result.ok, false);
+  assertEquals(result.failedStage?.error.kind, "interrupted");
 });

@@ -1,108 +1,18 @@
-import { z, type ZodTypeAny } from "zod";
+import { z } from "zod";
+import {
+  type ConstrainSchemaNode,
+  ConstrainSchemaNodeSchema,
+} from "../structures/TaskSchema.ts";
 
-const ConstrainPrimitiveValueSchema = z.union([
-  z.string(),
-  z.number(),
-  z.boolean(),
-  z.null(),
-]);
-
-const ConstrainNodeBaseSchema = z.object({
-  optional: z.boolean().optional(),
-  nullable: z.boolean().optional(),
-});
-
-const ConstrainNodeSchema: ZodTypeAny = z.lazy(() =>
-  z.discriminatedUnion("type", [
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("string"),
-      minLength: z.number().int().nonnegative().optional(),
-      maxLength: z.number().int().nonnegative().optional(),
-      pattern: z.string().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("number"),
-      min: z.number().optional(),
-      max: z.number().optional(),
-      int: z.boolean().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("boolean"),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("literal"),
-      value: ConstrainPrimitiveValueSchema,
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("enum"),
-      values: z.array(ConstrainPrimitiveValueSchema).min(1),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("array"),
-      items: ConstrainNodeSchema,
-      minItems: z.number().int().nonnegative().optional(),
-      maxItems: z.number().int().nonnegative().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("object"),
-      shape: z.record(z.string().min(1), ConstrainNodeSchema),
-      additionalProperties: z.boolean().optional(),
-    }).strict(),
-  ])
-);
-
-type ConstrainSchemaNode = {
-  type: "string";
-  minLength?: number;
-  maxLength?: number;
-  pattern?: string;
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "number";
-  min?: number;
-  max?: number;
-  int?: boolean;
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "boolean";
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "literal";
-  value: string | number | boolean | null;
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "enum";
-  values: Array<string | number | boolean | null>;
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "array";
-  items: ConstrainSchemaNode;
-  minItems?: number;
-  maxItems?: number;
-  optional?: boolean;
-  nullable?: boolean;
-} | {
-  type: "object";
-  shape: Record<string, ConstrainSchemaNode>;
-  additionalProperties?: boolean;
-  optional?: boolean;
-  nullable?: boolean;
-};
-
-function formatPath(path: Array<string | number | symbol>): string {
+function formatPath(path: Array<PropertyKey>): string {
   if (path.length === 0) return "root";
   return path.map((part) => String(part)).join(".");
 }
 
 function applyQualifiers(
-  schema: ZodTypeAny,
+  schema: z.ZodType,
   node: { optional?: boolean; nullable?: boolean },
-): ZodTypeAny {
+): z.ZodType {
   let next = schema;
   if (node.nullable) next = next.nullable();
   if (node.optional) next = next.optional();
@@ -112,7 +22,7 @@ function applyQualifiers(
 function nodeToZod(
   node: ConstrainSchemaNode,
   path: Array<string | number>,
-): ZodTypeAny {
+): z.ZodType {
   const location = formatPath(path);
 
   if (node.type === "string") {
@@ -159,7 +69,7 @@ function nodeToZod(
     const unionSchema = literalSchemas.length === 1
       ? literalSchemas[0]
       : z.union(
-        literalSchemas as unknown as [ZodTypeAny, ZodTypeAny, ...ZodTypeAny[]],
+        literalSchemas as unknown as [z.ZodType, z.ZodType, ...z.ZodType[]],
       );
     return applyQualifiers(unionSchema, node);
   }
@@ -171,32 +81,30 @@ function nodeToZod(
     return applyQualifiers(schema, node);
   }
 
-  const shape: Record<string, ZodTypeAny> = {};
+  const shape: Record<string, z.ZodType> = {};
   for (const [key, value] of Object.entries(node.shape)) {
     shape[key] = nodeToZod(value, [...path, key]);
   }
-  let objectSchema = z.object(shape);
-  if (node.additionalProperties === false) {
-    objectSchema = objectSchema.strict();
-  } else if (node.additionalProperties === true) {
-    objectSchema = objectSchema.passthrough();
-  }
+  const objectSchema = node.additionalProperties === false
+    ? z.strictObject(shape)
+    : node.additionalProperties === true
+      ? z.looseObject(shape)
+      : z.object(shape);
   return applyQualifiers(objectSchema, node);
 }
 
-export function constrainToZodSchema(constrain: unknown): ZodTypeAny {
-  const parsed = (ConstrainNodeSchema as ZodTypeAny).safeParse(constrain);
+export function constrainToZodSchema(constrain: unknown): z.ZodType {
+  const parsed = ConstrainSchemaNodeSchema.safeParse(constrain);
   if (!parsed.success) {
     const message = parsed.error.issues
       .map((issue) => `${formatPath(issue.path)}: ${issue.message}`)
       .join("; ");
     throw new Error(
-      `Invalid constrain declaration: ${
-        message || "expected typed schema node"
+      `Invalid constrain declaration: ${message || "expected typed schema node"
       }`,
       { cause: parsed.error },
     );
   }
 
-  return nodeToZod(parsed.data as ConstrainSchemaNode, []);
+  return nodeToZod(parsed.data, []);
 }

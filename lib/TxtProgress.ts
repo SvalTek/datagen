@@ -222,12 +222,11 @@ function fitSegment(
  * @returns A value safe to convert into a segment index.
  */
 function clampProgressValue(value: number, max: number): number {
-  if (!Number.isFinite(value)) {
+  if (!Number.isFinite(value) || value <= 0) {
     return 0;
   }
 
-  const lowerBounded = Math.max(0, value);
-  return Math.min(lowerBounded, max - Number.EPSILON);
+  return Math.min(value, max);
 }
 
 /**
@@ -266,9 +265,9 @@ export function createProgressBar(
 
   const safeValue = clampProgressValue(value, max);
   const segmentValue = max / resolution;
-  const activeIndex = Math.min(
-    resolution - 1,
-    Math.floor(safeValue / segmentValue),
+  const activeIndex = Math.max(
+    0,
+    Math.min(resolution - 1, Math.floor(safeValue / segmentValue)),
   );
   const inactiveSegment = fitSegment(trackPiece, segmentWidth, padCharacter);
   const activeSegment = fitSegment(trackPoint, segmentWidth, padCharacter);
@@ -419,5 +418,3 @@ export class TxtProgressBar {
     });
   }
 }
-
-export { TxtProgressBar as txtProgressBar };

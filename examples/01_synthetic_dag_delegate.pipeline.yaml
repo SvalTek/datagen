@@ -66,8 +66,6 @@ stages:
           path: records
           kind: array_min_length
           value: 1
-    metadata:
-      purpose: feature-tour-seed
 
   # 2) Normalize each record independently (iter mode).
   - id: normalize_item

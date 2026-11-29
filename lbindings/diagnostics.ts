@@ -17,19 +17,23 @@ export class DiagnosticsBindings extends LuaBindings {
   }
   @LuaBinding()
   static warning(this: DiagnosticsBindings, kind: unknown, message: unknown) {
-    if (typeof kind !== "string" || !kind.trim()) return;
+    if (typeof kind !== "string" || !kind.trim()) {
+      throw new Error("Diagnostics.warning requires a non-empty warning kind");
+    }
     this.diagnostics.warnings.push({
       kind: kind.trim(),
-      message: typeof message === "string" ? message : String(message),
+      message: typeof message === "string" ? message : String(message ?? ""),
     });
   }
 
   @LuaBinding()
   static info(this: DiagnosticsBindings, kind: unknown, message: unknown) {
-    if (typeof kind !== "string" || !kind.trim()) return;
+    if (typeof kind !== "string" || !kind.trim()) {
+      throw new Error("Diagnostics.info requires a non-empty info kind");
+    }
     this.diagnostics.infos.push({
       kind: kind.trim(),
-      message: typeof message === "string" ? message : String(message),
+      message: typeof message === "string" ? message : String(message ?? ""),
     });
   }
 

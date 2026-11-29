@@ -4,6 +4,7 @@ import {
   LuaBinding,
   LuaBindings,
 } from "LuaBridge";
+import { isAuthorizationError } from "../lib/llm/types.ts";
 import { isRecord } from "./internal/values.ts";
 import { coerceStringList } from "./internal/lists.ts";
 import {
@@ -14,49 +15,81 @@ import {
 } from "./internal/llm.ts";
 import type { ExecuteLuaStageInput, LuaLlmRequestResult } from "./types.ts";
 
+function isNonRetryableLlmError(error: unknown): boolean {
+  if (isAuthorizationError(error)) return true;
+  if (error instanceof DOMException && error.name === "AbortError") return true;
+  if (
+    error instanceof Error &&
+    error.message.includes("is unavailable in this runtime context")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 @LuaBinder({ namespace: "LLM", readonly: true })
 export class LlmBindings extends LuaBindings {
+  private nextCallOffset = 0;
+
   constructor(
     ctx: BindingContext,
     private readonly request: ExecuteLuaStageInput["llmRequest"],
+    private readonly abortSignal?: AbortSignal,
   ) {
     super(ctx);
   }
+
   private async requestLlm(
     helperName: string,
     prompt: unknown,
     options?: unknown,
+    exampleOffset?: number,
   ): Promise<LuaLlmRequestResult> {
+    if (this.abortSignal?.aborted) {
+      throw this.abortSignal.reason instanceof Error
+        ? this.abortSignal.reason
+        : new DOMException("Operation aborted", "AbortError");
+    }
     if (!this.request) {
       throw new Error(`${helperName} is unavailable in this runtime context`);
     }
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error(`${helperName} requires a non-empty prompt string`);
     }
-    return await this.request(prompt, toCompletionSettings(options));
+    const offset = exampleOffset ?? this.nextCallOffset++;
+    return await this.request(prompt, toCompletionSettings(options), {
+      exampleOffset: offset,
+    });
   }
-  @LuaBinding({ isAsync: true })
-  static async generate(
-    this: LlmBindings,
+
+  private async generateWithOffset(
     prompt: unknown,
-    options?: unknown,
+    options: unknown,
+    exampleOffset: number,
   ): Promise<string> {
-    const result = await this.requestLlm("LLM.generate", prompt, options);
+    const result = await this.requestLlm(
+      "LLM.generate",
+      prompt,
+      options,
+      exampleOffset,
+    );
     result.commit();
     return result.output;
   }
 
-  @LuaBinding({ isAsync: true })
-  static async generateObject(
-    this: LlmBindings,
+  private async generateObjectWithOffset(
     prompt: unknown,
-    options?: unknown,
+    options: unknown,
+    exampleOffset: number,
   ): Promise<Record<string, unknown>> {
-    const result = await this.requestLlm("LLM.generateObject", prompt, options);
+    const result = await this.requestLlm(
+      "LLM.generateObject",
+      prompt,
+      options,
+      exampleOffset,
+    );
     const parsed = parseJsonValue(result.output, "LLM.generateObject");
-    if (
-      !isRecord(parsed)
-    ) {
+    if (!isRecord(parsed)) {
       throw new Error(
         "LLM.generateObject requires the model output JSON to be an object",
       );
@@ -66,12 +99,39 @@ export class LlmBindings extends LuaBindings {
   }
 
   @LuaBinding({ isAsync: true })
+  static generate(
+    this: LlmBindings,
+    prompt: unknown,
+    options?: unknown,
+  ): Promise<string> {
+    return this.generateWithOffset(prompt, options, this.nextCallOffset++);
+  }
+
+  @LuaBinding({ isAsync: true })
+  static generateObject(
+    this: LlmBindings,
+    prompt: unknown,
+    options?: unknown,
+  ): Promise<Record<string, unknown>> {
+    return this.generateObjectWithOffset(
+      prompt,
+      options,
+      this.nextCallOffset++,
+    );
+  }
+
+  @LuaBinding({ isAsync: true })
   static async generateJson(
     this: LlmBindings,
     prompt: unknown,
     options?: unknown,
   ): Promise<unknown> {
-    const result = await this.requestLlm("LLM.generateJson", prompt, options);
+    const result = await this.requestLlm(
+      "LLM.generateJson",
+      prompt,
+      options,
+      this.nextCallOffset++,
+    );
     const parsed = parseJsonValue(result.output, "LLM.generateJson");
     result.commit();
     return parsed;
@@ -86,7 +146,9 @@ export class LlmBindings extends LuaBindings {
     const promptList = coerceStringList(prompts, "LLM.generateMany");
     const out: string[] = [];
     for (const prompt of promptList) {
-      out.push(await LlmBindings.generate.call(this, prompt, options));
+      out.push(
+        await this.generateWithOffset(prompt, options, this.nextCallOffset++),
+      );
     }
     return out;
   }
@@ -102,15 +164,20 @@ export class LlmBindings extends LuaBindings {
       throw new Error("LLM.withRetry requires a non-empty prompt string");
     }
     const retryOptions = parseRetryOptions(retry);
+    const callOffset = this.nextCallOffset++;
     let lastError: unknown;
     for (let attempt = 1; attempt <= retryOptions.maxAttempts; attempt++) {
       try {
-        return await LlmBindings.generate.call(this, prompt, options);
+        return await this.generateWithOffset(prompt, options, callOffset);
       } catch (error) {
         lastError = error;
-        if (attempt >= retryOptions.maxAttempts) break;
+        if (
+          isNonRetryableLlmError(error) || attempt >= retryOptions.maxAttempts
+        ) {
+          break;
+        }
         if (retryOptions.backoffMs > 0) {
-          await sleep(retryOptions.backoffMs);
+          await sleep(retryOptions.backoffMs, this.abortSignal);
         }
       }
     }
@@ -130,15 +197,20 @@ export class LlmBindings extends LuaBindings {
       );
     }
     const retryOptions = parseRetryOptions(retry);
+    const callOffset = this.nextCallOffset++;
     let lastError: unknown;
     for (let attempt = 1; attempt <= retryOptions.maxAttempts; attempt++) {
       try {
-        return await LlmBindings.generateObject.call(this, prompt, options);
+        return await this.generateObjectWithOffset(prompt, options, callOffset);
       } catch (error) {
         lastError = error;
-        if (attempt >= retryOptions.maxAttempts) break;
+        if (
+          isNonRetryableLlmError(error) || attempt >= retryOptions.maxAttempts
+        ) {
+          break;
+        }
         if (retryOptions.backoffMs > 0) {
-          await sleep(retryOptions.backoffMs);
+          await sleep(retryOptions.backoffMs, this.abortSignal);
         }
       }
     }

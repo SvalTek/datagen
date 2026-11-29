@@ -121,9 +121,6 @@ stages:
           chosenIndex = chosenIndex,
           syntheticUserTurn = Text.trim(syntheticUserTurn)
         }
-    retry:
-      enabled: true
-      maxAttempts: 2
     constrain:
       type: object
       shape:

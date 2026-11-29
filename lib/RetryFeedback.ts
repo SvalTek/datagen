@@ -91,9 +91,9 @@ export function buildRetryFeedbackAppendix(
       const reason = validationReason(issue);
       if (!emittedReasons.has(reason)) {
         pushReasonBullet(lines, reason);
+        pushSimilarityMetrics(lines, issue);
         emittedReasons.add(reason);
       }
-      pushSimilarityMetrics(lines, issue);
     }
   } else {
     pushReasonBullet(lines, input.reason);

@@ -14,7 +14,7 @@ import type {
   LlmRunMetadata,
   LlmRunsByStage,
 } from "./llm/types.ts";
-import { LlmTruncatedOutputError } from "./llm/types.ts";
+import { isAuthorizationError, LlmTruncatedOutputError } from "./llm/types.ts";
 import type {
   LuaRuntimeOptionsInput,
   StageInput,
@@ -47,6 +47,7 @@ export interface ConversationRewriteWarning {
   attempt?: number;
   maxAttempts?: number;
   validatorName?: string;
+  fatalAuthorization?: boolean;
 }
 
 export interface ConversationRewriteInfo {
@@ -76,6 +77,25 @@ export interface ConversationRewriteResult {
   llmRuns: LlmRunMetadata[];
 }
 
+export interface RewriteConversationRecordInput {
+  record: unknown;
+  stage: StageInput;
+  agentFactory: () => ConversationRewriteAgent;
+  textAgentFactory?: () => TextGenerationAgent;
+  completionOptions?: CompletionSettings;
+  workflowPath?: string;
+  pipelineRuntime?: LuaRuntimeOptionsInput;
+  initialContext?: unknown;
+  outputsByStage?: Record<string, unknown>;
+  pipelineInputRecords?: unknown[];
+  stageIndex?: number;
+  recordIndex?: number;
+  streamModelCalls?: boolean;
+  onToken?: (token: string) => void;
+  llmRunsByStage?: LlmRunsByStage;
+  abortSignal?: AbortSignal;
+}
+
 function evaluateTurnWhen(
   transform: NonNullable<StageInput["transform"]>,
   turn: unknown,
@@ -92,15 +112,12 @@ function evaluateTurnWhen(
   if (transform.turnWhen.equals !== undefined) {
     return target === transform.turnWhen.equals;
   }
-
   if (transform.turnWhen.notEquals !== undefined) {
     return target !== transform.turnWhen.notEquals;
   }
-
   if (transform.turnWhen.any !== undefined) {
     return transform.turnWhen.any.some((candidate) => target === candidate);
   }
-
   if (transform.turnWhen.notAny !== undefined) {
     return !transform.turnWhen.notAny.some((candidate) => target === candidate);
   }
@@ -108,13 +125,15 @@ function evaluateTurnWhen(
   return true;
 }
 
-async function preprocessTurn(
+async function runTurnLuaHook(
   input: {
+    hookKind: "preprocess" | "postprocess";
     record: unknown;
     turn: unknown;
     turnIndex: number;
     priorTurns: unknown[];
     stage: StageInput;
+    stageIndex: number;
     transform: NonNullable<StageInput["transform"]>;
     textAgentFactory: () => TextGenerationAgent | ConversationRewriteAgent;
     onLlmRun: (metadata: LlmRunMetadata) => void;
@@ -124,6 +143,7 @@ async function preprocessTurn(
     initialContext?: unknown;
     outputsByStage?: Record<string, unknown>;
     pipelineInputRecords?: unknown[];
+    abortSignal?: AbortSignal;
   },
 ): Promise<
   | {
@@ -137,33 +157,46 @@ async function preprocessTurn(
     infos: ConversationRewriteInfo[];
   }
 > {
-  if (!input.transform.turnPreprocess) {
+  const luaConfig = input.hookKind === "preprocess"
+    ? input.transform.turnPreprocess
+    : input.transform.turnPostprocess;
+  if (!luaConfig) {
     return { ok: true, turn: input.turn as Record<string, unknown>, infos: [] };
   }
 
+  const hookSuffix = input.hookKind === "preprocess"
+    ? "turn_preprocess"
+    : "turn_postprocess";
+  const hookLabel = input.hookKind === "preprocess"
+    ? "turnPreprocess"
+    : "turnPostprocess";
+  const stageBaseName = input.stage.id?.trim() || input.stage.name?.trim() ||
+    "conversation_rewrite";
+
   const luaStage: StageInput = {
-    name: `${
-      input.stage.name ?? input.stage.id ?? "conversation_rewrite"
-    }_turn_preprocess`,
-    instructions:
-      "Preprocess the current target turn before conversation rewrite.",
+    name: `${stageBaseName}_${hookSuffix}`,
+    instructions: input.hookKind === "preprocess"
+      ? "Preprocess the current target turn before conversation rewrite."
+      : "Postprocess the rewritten target turn before validation and writeback.",
     mode: "lua",
     reasoning: input.stage.reasoning,
-    lua: input.transform.turnPreprocess,
+    lua: luaConfig,
   };
 
+  let luaCallOffset = 0;
   const run = await executeLuaStage({
     stage: luaStage,
-    stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_preprocess",
-    stageIndex: -1,
+    stageIdentifier: luaStage.name ?? `conversation_rewrite_${hookSuffix}`,
+    stageIndex: input.stageIndex,
     workflowPath: input.workflowPath ?? ".",
     pipelineRuntime: input.pipelineRuntime,
+    abortSignal: input.abortSignal,
     context: {
       initialContext: input.initialContext,
       outputsByStage: input.outputsByStage ?? {},
       stageInput: input.turn,
-      stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_preprocess",
-      stageIndex: -1,
+      stageIdentifier: luaStage.name ?? `conversation_rewrite_${hookSuffix}`,
+      stageIndex: input.stageIndex,
       record: input.record,
       turn: input.turn,
       turnIndex: input.turnIndex,
@@ -171,18 +204,18 @@ async function preprocessTurn(
       transform: input.transform,
       pipelineInputRecords: input.pipelineInputRecords,
       stage: {
-        identifier: input.stage.id ?? input.stage.name ??
-          "conversation_rewrite_turn_preprocess",
-        index: -1,
+        identifier: stageBaseName,
+        index: input.stageIndex,
       },
     },
-    llmRequest: async (prompt, options) => {
+    llmRequest: async (prompt, options, meta) => {
       const compiledContext = await compileLlmContext({
         stage: input.stage,
         agentSystem: TEXT_GENERATION_SYSTEM,
         agentInstructions: TEXT_GENERATION_INSTRUCTIONS,
         input: prompt,
         inputText: prompt,
+        exampleOffset: meta?.exampleOffset ?? luaCallOffset++,
         templateContext: {
           initialContext: input.initialContext,
           priorStageOutputs: Object.entries(input.outputsByStage ?? {}).map(
@@ -190,9 +223,8 @@ async function preprocessTurn(
           ),
           pipelineInputRecords: input.pipelineInputRecords,
           stage: {
-            identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
-              "conversation_rewrite_turn_preprocess",
-            index: -1,
+            identifier: stageBaseName,
+            index: input.stageIndex,
           },
         },
       });
@@ -201,6 +233,7 @@ async function preprocessTurn(
         systemPrompt: compiledContext.systemPrompt,
         instructions: compiledContext.instructions,
         messageHistory: compiledContext.messageHistory,
+        abortSignal: input.abortSignal,
         coordinates: { turnIndex: input.turnIndex },
         settings: {
           ...input.completionOptions,
@@ -217,18 +250,22 @@ async function preprocessTurn(
     },
   });
 
+  const mappedInfos = run.infos.map((info) => ({
+    ...info,
+    turnIndex: input.turnIndex,
+  }));
+
   if (!run.ok) {
     return {
       ok: false,
       warning: {
-        kind: "turn_preprocess_failed",
+        kind: input.hookKind === "preprocess"
+          ? "turn_preprocess_failed"
+          : "turn_postprocess_failed",
         turnIndex: input.turnIndex,
         message: run.message,
       },
-      infos: run.infos.map((info) => ({
-        ...info,
-        turnIndex: input.turnIndex,
-      })),
+      infos: mappedInfos,
     };
   }
 
@@ -238,177 +275,21 @@ async function preprocessTurn(
     return {
       ok: false,
       warning: {
-        kind: "invalid_turn_preprocess_output",
+        kind: input.hookKind === "preprocess"
+          ? "invalid_turn_preprocess_output"
+          : "invalid_turn_postprocess_output",
         turnIndex: input.turnIndex,
         message:
-          "turnPreprocess must return a JSON object representing the target turn",
+          `${hookLabel} must return a JSON object representing the target turn`,
       },
-      infos: run.infos.map((info) => ({
-        ...info,
-        turnIndex: input.turnIndex,
-      })),
+      infos: mappedInfos,
     };
   }
 
   return {
     ok: true,
     turn: run.output as Record<string, unknown>,
-    infos: run.infos.map((info) => ({
-      ...info,
-      turnIndex: input.turnIndex,
-    })),
-  };
-}
-
-async function postprocessTurn(
-  input: {
-    record: unknown;
-    turn: unknown;
-    turnIndex: number;
-    priorTurns: unknown[];
-    stage: StageInput;
-    transform: NonNullable<StageInput["transform"]>;
-    textAgentFactory: () => TextGenerationAgent | ConversationRewriteAgent;
-    onLlmRun: (metadata: LlmRunMetadata) => void;
-    completionOptions?: CompletionSettings;
-    workflowPath?: string;
-    pipelineRuntime?: LuaRuntimeOptionsInput;
-    initialContext?: unknown;
-    outputsByStage?: Record<string, unknown>;
-    pipelineInputRecords?: unknown[];
-  },
-): Promise<
-  | {
-    ok: true;
-    turn: Record<string, unknown>;
-    infos: ConversationRewriteInfo[];
-  }
-  | {
-    ok: false;
-    warning: ConversationRewriteWarning;
-    infos: ConversationRewriteInfo[];
-  }
-> {
-  if (!input.transform.turnPostprocess) {
-    return { ok: true, turn: input.turn as Record<string, unknown>, infos: [] };
-  }
-
-  const luaStage: StageInput = {
-    name: `${
-      input.stage.name ?? input.stage.id ?? "conversation_rewrite"
-    }_turn_postprocess`,
-    instructions:
-      "Postprocess the rewritten target turn before validation and writeback.",
-    mode: "lua",
-    reasoning: input.stage.reasoning,
-    lua: input.transform.turnPostprocess,
-  };
-
-  const run = await executeLuaStage({
-    stage: luaStage,
-    stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_postprocess",
-    stageIndex: -1,
-    workflowPath: input.workflowPath ?? ".",
-    pipelineRuntime: input.pipelineRuntime,
-    context: {
-      initialContext: input.initialContext,
-      outputsByStage: input.outputsByStage ?? {},
-      stageInput: input.turn,
-      stageIdentifier: luaStage.name ?? "conversation_rewrite_turn_postprocess",
-      stageIndex: -1,
-      record: input.record,
-      turn: input.turn,
-      turnIndex: input.turnIndex,
-      priorTurns: input.priorTurns,
-      transform: input.transform,
-      pipelineInputRecords: input.pipelineInputRecords,
-      stage: {
-        identifier: input.stage.id ?? input.stage.name ??
-          "conversation_rewrite_turn_postprocess",
-        index: -1,
-      },
-    },
-    llmRequest: async (prompt, options) => {
-      const compiledContext = await compileLlmContext({
-        stage: input.stage,
-        agentSystem: TEXT_GENERATION_SYSTEM,
-        agentInstructions: TEXT_GENERATION_INSTRUCTIONS,
-        input: prompt,
-        inputText: prompt,
-        templateContext: {
-          initialContext: input.initialContext,
-          priorStageOutputs: Object.entries(input.outputsByStage ?? {}).map(
-            ([stageIdentifier, output]) => ({ stageIdentifier, output }),
-          ),
-          pipelineInputRecords: input.pipelineInputRecords,
-          stage: {
-            identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
-              "conversation_rewrite_turn_postprocess",
-            index: -1,
-          },
-        },
-      });
-      const result = await input.textAgentFactory().run({
-        prompt: compiledContext.prompt,
-        systemPrompt: compiledContext.systemPrompt,
-        instructions: compiledContext.instructions,
-        messageHistory: compiledContext.messageHistory,
-        coordinates: { turnIndex: input.turnIndex },
-        settings: {
-          ...input.completionOptions,
-          think: input.stage.reasoning ?? input.completionOptions?.think ??
-            false,
-          ...options,
-        },
-      });
-      input.onLlmRun(result.metadata);
-      return {
-        output: result.output,
-        commit: () => {},
-      };
-    },
-  });
-
-  if (!run.ok) {
-    return {
-      ok: false,
-      warning: {
-        kind: "turn_postprocess_failed",
-        turnIndex: input.turnIndex,
-        message: run.message,
-      },
-      infos: run.infos.map((info) => ({
-        ...info,
-        turnIndex: input.turnIndex,
-      })),
-    };
-  }
-
-  if (
-    !run.output || typeof run.output !== "object" || Array.isArray(run.output)
-  ) {
-    return {
-      ok: false,
-      warning: {
-        kind: "invalid_turn_postprocess_output",
-        turnIndex: input.turnIndex,
-        message:
-          "turnPostprocess must return a JSON object representing the target turn",
-      },
-      infos: run.infos.map((info) => ({
-        ...info,
-        turnIndex: input.turnIndex,
-      })),
-    };
-  }
-
-  return {
-    ok: true,
-    turn: run.output as Record<string, unknown>,
-    infos: run.infos.map((info) => ({
-      ...info,
-      turnIndex: input.turnIndex,
-    })),
+    infos: mappedInfos,
   };
 }
 
@@ -499,8 +380,6 @@ function buildPriorConversationMessages(
   turns: unknown[],
   transform: NonNullable<StageInput["transform"]>,
 ): ModelMessage[] {
-  // Windowing is applied centrally by compileLlmContext, which bounds whatever
-  // history a call actually sends. This only maps dataset turns into roles.
   const messages: ModelMessage[] = [];
   for (const turn of turns) {
     if (!turn || typeof turn !== "object" || Array.isArray(turn)) continue;
@@ -559,10 +438,15 @@ function buildValidatorMismatchWarning(
 
 function normalizeRewriteOutput(rawModelOutput: string): string {
   const trimmed = rawModelOutput.trim();
-  const fencedMatch = /^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n?([\s\S]*?)\r?\n?```$/s
+  const fencedMatch = /^```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/
     .exec(trimmed);
   if (fencedMatch) {
-    return fencedMatch[1]?.trim() ?? "";
+    const inner = fencedMatch[1] ?? "";
+    // Do not strip outer fences when the body contains inner fence lines,
+    // which indicates multiple distinct code blocks in the assistant turn.
+    if (!/^\s*```/m.test(inner)) {
+      return inner.trim();
+    }
   }
   return trimmed;
 }
@@ -570,6 +454,7 @@ function normalizeRewriteOutput(rawModelOutput: string): string {
 async function rewriteTurnOnce(
   input: {
     stage: StageInput;
+    stageIndex: number;
     agentFactory: () => ConversationRewriteAgent;
     completionOptions?: CompletionSettings;
     priorTurns: unknown[];
@@ -586,6 +471,7 @@ async function rewriteTurnOnce(
     outputsByStage?: Record<string, unknown>;
     pipelineInputRecords?: unknown[];
     llmRunsByStage?: LlmRunsByStage;
+    abortSignal?: AbortSignal;
   },
 ): Promise<
   | {
@@ -634,7 +520,7 @@ async function rewriteTurnOnce(
       stage: {
         identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
           "conversation_rewrite",
-        index: -1,
+        index: input.stageIndex,
       },
     },
   });
@@ -653,6 +539,7 @@ async function rewriteTurnOnce(
       systemPrompt: compiledContext.systemPrompt,
       instructions: compiledContext.instructions,
       messageHistory: compiledContext.messageHistory,
+      abortSignal: input.abortSignal,
       settings: {
         ...input.completionOptions,
         think: input.stage.reasoning ?? input.completionOptions?.think ?? false,
@@ -669,8 +556,17 @@ async function rewriteTurnOnce(
     rawModelOutput = result.output;
     metadata = result.metadata;
   } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
+    if (input.abortSignal?.aborted) {
+      throw input.abortSignal.reason instanceof Error
+        ? input.abortSignal.reason
+        : new DOMException("Operation aborted", "AbortError");
+    }
     const truncated = error instanceof LlmTruncatedOutputError;
     if (truncated) metadata = error.metadata;
+    const fatalAuthorization = !truncated && isAuthorizationError(error);
     return {
       ok: false,
       retryable: truncated,
@@ -680,6 +576,7 @@ async function rewriteTurnOnce(
         attempt: input.attempt,
         maxAttempts: input.maxAttempts,
         message: error instanceof Error ? error.message : "Model call failed",
+        ...(fatalAuthorization ? { fatalAuthorization: true } : {}),
       },
       trace: {
         turnIndex: input.turnIndex,
@@ -737,30 +634,20 @@ async function rewriteTurnOnce(
 }
 
 export async function rewriteConversationRecord(
-  record: unknown,
-  stage: StageInput,
-  agentFactory: () => ConversationRewriteAgent,
-  completionOptions?: CompletionSettings,
-  workflowPath?: string,
-  pipelineRuntime?: LuaRuntimeOptionsInput,
-  initialContext?: unknown,
-  outputsByStage?: Record<string, unknown>,
-  pipelineInputRecords?: unknown[],
-  recordIndex?: number,
-  streamModelCalls = false,
-  onToken: (token: string) => void = () => {},
-  llmRunsByStage?: LlmRunsByStage,
-  textAgentFactory?: () => TextGenerationAgent,
+  input: RewriteConversationRecordInput,
 ): Promise<ConversationRewriteResult> {
-  stage = prepareStageExamples(stage);
-  const transformedRecord = structuredClone(record);
+  const stage = prepareStageExamples(input.stage);
+  const stageIndex = input.stageIndex ?? 0;
+  const transformedRecord = structuredClone(input.record);
   const warnings: ConversationRewriteWarning[] = [];
   const infos: ConversationRewriteInfo[] = [];
   const traces: ConversationRewriteTrace[] = [];
   const llmRuns: LlmRunMetadata[] = [];
   const transform = stage.transform;
   const maxAttempts = resolveMaxAttempts(stage);
-  const resolvedTextAgentFactory = textAgentFactory ?? agentFactory;
+  const resolvedTextAgentFactory = input.textAgentFactory ?? input.agentFactory;
+  const streamModelCalls = input.streamModelCalls ?? false;
+  const onToken = input.onToken ?? (() => {});
 
   if (!transform || transform.kind !== "conversation_rewrite") {
     throw new Error("conversation_rewrite transform config is required");
@@ -791,6 +678,12 @@ export async function rewriteConversationRecord(
 
   const turns = conversationsValue as unknown[];
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
+    if (input.abortSignal?.aborted) {
+      throw input.abortSignal.reason instanceof Error
+        ? input.abortSignal.reason
+        : new DOMException("Operation aborted", "AbortError");
+    }
+
     const currentTurn = turns[turnIndex];
     if (
       !currentTurn ||
@@ -833,35 +726,39 @@ export async function rewriteConversationRecord(
       continue;
     }
 
-    const preprocessedTurn = await preprocessTurn({
+    const preprocessedTurn = await runTurnLuaHook({
+      hookKind: "preprocess",
       record: transformedRecord,
       turn: currentTurnObject,
       turnIndex,
       priorTurns: turns.slice(0, turnIndex),
       stage,
+      stageIndex,
       transform,
       textAgentFactory: resolvedTextAgentFactory,
       onLlmRun: (metadata) =>
-        llmRuns.push({ ...metadata, recordIndex, turnIndex }),
-      completionOptions,
-      workflowPath,
-      pipelineRuntime,
-      initialContext,
-      outputsByStage,
-      pipelineInputRecords,
+        llmRuns.push({
+          ...metadata,
+          recordIndex: input.recordIndex,
+          turnIndex,
+        }),
+      completionOptions: input.completionOptions,
+      workflowPath: input.workflowPath,
+      pipelineRuntime: input.pipelineRuntime,
+      initialContext: input.initialContext,
+      outputsByStage: input.outputsByStage,
+      pipelineInputRecords: input.pipelineInputRecords,
+      abortSignal: input.abortSignal,
     });
+    infos.push(...preprocessedTurn.infos);
     if (!preprocessedTurn.ok) {
-      infos.push(...preprocessedTurn.infos);
       warnings.push(preprocessedTurn.warning);
       continue;
     }
-    infos.push(...preprocessedTurn.infos);
 
-    turns[turnIndex] = preprocessedTurn.turn;
-    const currentTargetTurn = turns[turnIndex] as Record<string, unknown>;
-
-    const targetRole = currentTargetTurn[transform.roleField];
-    const targetContent = currentTargetTurn[transform.contentField];
+    const candidateTurn = preprocessedTurn.turn;
+    const targetRole = candidateTurn[transform.roleField];
+    const targetContent = candidateTurn[transform.contentField];
     if (typeof targetRole !== "string") {
       warnings.push({
         kind: "invalid_turn_shape",
@@ -882,6 +779,10 @@ export async function rewriteConversationRecord(
       continue;
     }
 
+    // Commit preprocessed turn only after validating its shape.
+    turns[turnIndex] = candidateTurn;
+    const currentTargetTurn = candidateTurn;
+
     if (!transform.targetRoles.includes(targetRole)) {
       continue;
     }
@@ -896,8 +797,9 @@ export async function rewriteConversationRecord(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const attemptResult = await rewriteTurnOnce({
         stage,
-        agentFactory,
-        completionOptions,
+        stageIndex,
+        agentFactory: input.agentFactory,
+        completionOptions: input.completionOptions,
         priorTurns: turns.slice(0, turnIndex),
         currentTurn: currentTargetTurn,
         turnIndex,
@@ -905,13 +807,14 @@ export async function rewriteConversationRecord(
         promptFeedbackAppendix: feedbackAppendix,
         attempt,
         maxAttempts,
-        recordIndex,
+        recordIndex: input.recordIndex,
         streamModelCalls,
         onToken,
-        initialContext,
-        outputsByStage,
-        pipelineInputRecords,
-        llmRunsByStage,
+        initialContext: input.initialContext,
+        outputsByStage: input.outputsByStage,
+        pipelineInputRecords: input.pipelineInputRecords,
+        llmRunsByStage: input.llmRunsByStage,
+        abortSignal: input.abortSignal,
       });
       if (attemptResult.metadata) llmRuns.push(attemptResult.metadata);
       if (attemptResult.ok) {
@@ -919,29 +822,36 @@ export async function rewriteConversationRecord(
           ...currentTargetTurn,
           [transform.contentField]: attemptResult.rewrittenContent,
         };
-        const postprocessedTurn = await postprocessTurn({
+        const postprocessedTurn = await runTurnLuaHook({
+          hookKind: "postprocess",
           record: transformedRecord,
           turn: postprocessInputTurn,
           turnIndex,
           priorTurns: turns.slice(0, turnIndex),
           stage,
+          stageIndex,
           transform,
           textAgentFactory: resolvedTextAgentFactory,
           onLlmRun: (metadata) =>
-            llmRuns.push({ ...metadata, recordIndex, turnIndex }),
-          completionOptions,
-          workflowPath,
-          pipelineRuntime,
-          initialContext,
-          outputsByStage,
-          pipelineInputRecords,
+            llmRuns.push({
+              ...metadata,
+              recordIndex: input.recordIndex,
+              turnIndex,
+            }),
+          completionOptions: input.completionOptions,
+          workflowPath: input.workflowPath,
+          pipelineRuntime: input.pipelineRuntime,
+          initialContext: input.initialContext,
+          outputsByStage: input.outputsByStage,
+          pipelineInputRecords: input.pipelineInputRecords,
+          abortSignal: input.abortSignal,
         });
+        infos.push(...postprocessedTurn.infos.map((info) => ({
+          ...info,
+          attempt,
+          maxAttempts,
+        })));
         if (!postprocessedTurn.ok) {
-          infos.push(...postprocessedTurn.infos.map((info) => ({
-            ...info,
-            attempt,
-            maxAttempts,
-          })));
           traces.push({
             ...attemptResult.trace,
             failureKind: postprocessedTurn.warning.kind,
@@ -995,11 +905,11 @@ export async function rewriteConversationRecord(
         const originalTargetTurn = currentTurnObject;
         const originalTargetContent =
           originalTargetTurn[transform.contentField];
+        const validationSubject = Object.hasOwn(validatedTurn, "content")
+          ? validatedTurn
+          : { ...validatedTurn, content: targetContentAfterPostprocess };
         const validationResult = validateStageValue(
-          {
-            ...validatedTurn,
-            content: targetContentAfterPostprocess,
-          },
+          validationSubject,
           stage.validate,
           {
             skipInapplicablePaths: true,
@@ -1010,8 +920,8 @@ export async function rewriteConversationRecord(
                 : undefined,
               previous_turn: turnIndex > 0 ? turns[turnIndex - 1] : undefined,
               previous_same_role_turn: findPreviousTurnWithSameRole(
-                turns.slice(0, turnIndex),
-                turns.slice(0, turnIndex).length,
+                turns,
+                turnIndex,
                 transform.roleField,
                 targetRoleAfterPostprocess,
               ),
@@ -1022,6 +932,24 @@ export async function rewriteConversationRecord(
           const validatorWarning = buildValidatorMismatchWarning(
             validationResult.issues,
           );
+          if ((stage.validate?.onFailure ?? "fail") === "warn") {
+            turns[turnIndex] = validatedTurn;
+            traces.push({
+              ...attemptResult.trace,
+              validationIssues: validationResult.issues,
+              success: true,
+            });
+            finalWarning = {
+              kind: validatorWarning.kind,
+              turnIndex,
+              attempt,
+              maxAttempts,
+              message: validatorWarning.message,
+              validatorName: validatorWarning.validatorName,
+            };
+            break;
+          }
+
           traces.push({
             ...attemptResult.trace,
             validationIssues: validationResult.issues,
@@ -1038,13 +966,6 @@ export async function rewriteConversationRecord(
           };
         } else {
           turns[turnIndex] = validatedTurn;
-          infos.push(
-            ...postprocessedTurn.infos.map((info) => ({
-              ...info,
-              attempt,
-              maxAttempts,
-            })),
-          );
           traces.push({
             ...attemptResult.trace,
             success: true,
@@ -1069,9 +990,7 @@ export async function rewriteConversationRecord(
         feedbackAppendix = buildRetryFeedbackAppendix({
           attempt,
           maxAttempts,
-          failureKind: finalWarning.kind === "empty_output"
-            ? "empty_output"
-            : "validator_mismatch",
+          failureKind: "validator_mismatch",
           reason: finalWarning.message,
           validationIssues: traces[traces.length - 1].validationIssues,
           responseFormat: "text",

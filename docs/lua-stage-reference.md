@@ -220,7 +220,7 @@ Current guaranteed bindings:
 - `Regex.match(value, pattern, flags?)`
   - returns the first match or `nil`
   - match shape: `{ value, index, captures, groups }`
-  - `index` is 1-based for Lua ergonomics
+  - `index` is the 1-based UTF-8 byte index for Lua string compatibility
 - `Regex.matches(value, pattern, flags?)`
   - returns all matches; the global flag is applied automatically
 - `Regex.replace(value, pattern, replacement, flags?)`
@@ -303,7 +303,9 @@ Guaranteed by Datagen:
 - script vararg context via `local ctx = ...`
 
 Lua standard libraries are always enabled, including `table`, `string`, `math`,
-and `_G`.
+and `_G`, while unsafe host globals (`debug`, `io`, `dofile`, `loadfile`,
+`package.loadlib`, `os.execute`, `os.exit`) are removed during sandbox
+initialization.
 
 ## Input Source Behavior
 

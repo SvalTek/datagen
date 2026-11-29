@@ -2,6 +2,14 @@ import { jsonrepair } from "jsonrepair";
 
 function stripMarkdownFences(rawModelOutput: string): string {
   const trimmed = rawModelOutput.trim();
+  const outerFenceMatch = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(
+    trimmed,
+  );
+  if (outerFenceMatch) {
+    const inner = outerFenceMatch[1]?.trim();
+    if (inner) return inner;
+  }
+
   const embeddedFencedMatches = trimmed.matchAll(
     /```(?:json)?\s*([\s\S]*?)\s*```/gi,
   );
@@ -17,76 +25,84 @@ function stripMarkdownFences(rawModelOutput: string): string {
   return withoutTrailingFence.trim();
 }
 
-function findBalancedJsonSubstring(input: string): string | undefined {
-  let startIndex = -1;
-  let openingChar = "";
-  let closingChar = "";
+function findBalancedJsonSubstrings(input: string): string[] {
+  const results: string[] = [];
+  let cursor = 0;
 
-  for (let index = 0; index < input.length; index++) {
-    const char = input[index];
-    if (char === "{") {
-      startIndex = index;
-      openingChar = "{";
-      closingChar = "}";
-      break;
-    }
+  while (cursor < input.length) {
+    let startIndex = -1;
+    let openingChar = "";
+    let closingChar = "";
 
-    if (char === "[") {
-      startIndex = index;
-      openingChar = "[";
-      closingChar = "]";
-      break;
-    }
-  }
-
-  if (startIndex === -1) {
-    return undefined;
-  }
-
-  let depth = 0;
-  let inString = false;
-  let escaping = false;
-
-  for (let index = startIndex; index < input.length; index++) {
-    const char = input[index];
-
-    if (inString) {
-      if (escaping) {
-        escaping = false;
-        continue;
+    for (let index = cursor; index < input.length; index++) {
+      const char = input[index];
+      if (char === "{") {
+        startIndex = index;
+        openingChar = "{";
+        closingChar = "}";
+        break;
       }
+      if (char === "[") {
+        startIndex = index;
+        openingChar = "[";
+        closingChar = "]";
+        break;
+      }
+    }
 
-      if (char === "\\") {
-        escaping = true;
+    if (startIndex === -1) break;
+
+    let depth = 0;
+    let inString = false;
+    let escaping = false;
+    let closedAt = -1;
+
+    for (let index = startIndex; index < input.length; index++) {
+      const char = input[index];
+
+      if (inString) {
+        if (escaping) {
+          escaping = false;
+          continue;
+        }
+        if (char === "\\") {
+          escaping = true;
+          continue;
+        }
+        if (char === '"') {
+          inString = false;
+        }
         continue;
       }
 
       if (char === '"') {
-        inString = false;
+        inString = true;
+        continue;
       }
 
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-      continue;
-    }
-
-    if (char === openingChar) {
-      depth++;
-      continue;
-    }
-
-    if (char === closingChar) {
-      depth--;
-      if (depth === 0) {
-        return input.slice(startIndex, index + 1).trim();
+      if (char === openingChar) {
+        depth++;
+        continue;
       }
+
+      if (char === closingChar) {
+        depth--;
+        if (depth === 0) {
+          closedAt = index;
+          break;
+        }
+      }
+    }
+
+    if (closedAt !== -1) {
+      results.push(input.slice(startIndex, closedAt + 1).trim());
+      cursor = closedAt + 1;
+    } else {
+      cursor = startIndex + 1;
     }
   }
 
-  return undefined;
+  return results;
 }
 
 function mergeConcatenatedJsonStrings(input: string): string {
@@ -98,11 +114,15 @@ function mergeConcatenatedJsonStrings(input: string): string {
     let changed = false;
     const next = current.replace(
       concatenatedStringPattern,
-      (_match, leftEscaped: string, rightEscaped: string) => {
-        changed = true;
-        const left = JSON.parse(`"${leftEscaped}"`) as string;
-        const right = JSON.parse(`"${rightEscaped}"`) as string;
-        return JSON.stringify(left + right);
+      (match, leftEscaped: string, rightEscaped: string) => {
+        try {
+          const left = JSON.parse(`"${leftEscaped}"`) as string;
+          const right = JSON.parse(`"${rightEscaped}"`) as string;
+          changed = true;
+          return JSON.stringify(left + right);
+        } catch {
+          return match;
+        }
       },
     );
 
@@ -172,7 +192,7 @@ function repairTrailingMultilineStringField(
         escapeRawControlCharsForJsonString(trimmed.slice(valueStart, valueEnd))
       }"`,
     ) as string;
-    return trimmed.slice(0, valueStart) + JSON.stringify(decodedValue) +
+    return trimmed.slice(0, valueStart - 1) + JSON.stringify(decodedValue) +
       trimmed.slice(valueEnd + 1);
   } catch {
     return undefined;
@@ -225,16 +245,24 @@ function tryParseSimpleRewriteObject(
 }
 
 function collectCandidates(rawModelOutput: string): string[] {
+  const rawTrimmed = rawModelOutput.trim();
   const stripped = stripMarkdownFences(rawModelOutput);
   const candidates = new Set<string>();
 
   if (stripped) {
     candidates.add(stripped);
   }
+  if (rawTrimmed && rawTrimmed !== stripped) {
+    candidates.add(rawTrimmed);
+  }
 
-  const balanced = findBalancedJsonSubstring(stripped);
-  if (balanced) {
+  for (const balanced of findBalancedJsonSubstrings(stripped)) {
     candidates.add(balanced);
+  }
+  if (rawTrimmed !== stripped) {
+    for (const balanced of findBalancedJsonSubstrings(rawTrimmed)) {
+      candidates.add(balanced);
+    }
   }
 
   const repairedCandidates = [...candidates].map((candidate) =>
@@ -243,8 +271,7 @@ function collectCandidates(rawModelOutput: string): string[] {
 
   for (const candidate of repairedCandidates) {
     candidates.add(candidate);
-    const balancedCandidate = findBalancedJsonSubstring(candidate);
-    if (balancedCandidate) {
+    for (const balancedCandidate of findBalancedJsonSubstrings(candidate)) {
       candidates.add(balancedCandidate);
     }
   }

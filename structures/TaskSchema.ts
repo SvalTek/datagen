@@ -22,399 +22,6 @@ export type PipelineReasoningMode = "off" | "think" | "openai";
 export type PipelineProvider = "openai" | "ollama";
 export type StructuredOutputMode = "native" | "tool" | "prompted";
 
-export interface TurnExample {
-  /** The input for the example, which can be a string or an array of strings. */
-  input: string | string[];
-  /** The expected output for the example, which can be a string or an array of strings. */
-  output: string | string[];
-}
-
-export interface StagePromptTemplates {
-  /** OPTIONAL: Nunjucks template for the Vibes systemPrompt block. */
-  system?: string;
-  /** OPTIONAL: Nunjucks template for the Vibes instructions block. */
-  instructions?: string;
-  /** OPTIONAL: Nunjucks template for the final user prompt. */
-  user?: string;
-}
-
-export interface SyntheticHistoryTurn {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
-
-export interface Stage {
-  // ─── Main Fields ─────────────────────────────────────────────────────
-
-  /** OPTIONAL: The name of the stage. */
-  name?: string;
-  /** OPTIONAL: Stable stage identifier used for graph dependencies and reporting. */
-  id?: string;
-  /** OPTIONAL: The description of the stage. */
-  description?: string;
-  /** OPTIONAL: Raw per-stage model override. */
-  model?: string;
-  /** The instructions for the stage. */
-  instructions: string;
-
-  // ─── Optional Fields ─────────────────────────────────────────────────
-
-  /** OPTIONAL: system prompt sent as a provider system message during this stage. */
-  system?: string;
-
-  /** OPTIONAL: A set of rules that can be used to validate the model's output during this stage.
-   * Include: "sentences that encourage the model to generate responses that are relevant, coherent, and aligned with the task's objectives."
-   * Exclude: "sentences that discourage the model from generating responses that are irrelevant, incoherent, or misaligned with the task's objectives."
-   * These rules can be used to guide the model's behavior and ensure that the generated responses meet certain criteria or standards.
-   * The specific implementation of how these rules are applied will depend on the the model and Stage instructions, Not all models may enforce these rules,
-   * but they can be used as a way to provide additional guidance and constraints on the model's output during this stage.
-   * This field is optional and can be used as needed to enhance the quality and relevance of the model's responses during this stage.
-   */
-  rules?: {
-    include?: string[];
-    exclude?: string[];
-  };
-
-  /** OPTIONAL: Authored non-conversational context included in the final user prompt. */
-  context?: string;
-
-  /** OPTIONAL: Workflow-authored synthetic history emitted as real chat turns. */
-  history?: SyntheticHistoryTurn[];
-
-  /** OPTIONAL: A list of Example objects that provide sample interactions or data relevant to this stage.
-   * Each Example can include input-output pairs or any relevant examples that can help guide the model's behavior during this stage.
-   */
-  examples?: TurnExample[];
-
-  /** OPTIONAL: Max prior conversation turns sent as history (sliding window). */
-  priorTurns?: number;
-
-  /** OPTIONAL: Max examples rendered into the <examples> block. */
-  exampleCount?: number;
-
-  /** OPTIONAL: Deal a different example slice per turn instead of the first N. */
-  randomExamples?: boolean;
-
-  /** OPTIONAL: Seed for example selection, for reproducible runs. */
-  exampleSeed?: number;
-
-  /** OPTIONAL: Inline Nunjucks overrides for the logical prompt blocks. */
-  promptTemplates?: StagePromptTemplates;
-  /** OPTIONAL: Accumulate successful generated Agent messages. Defaults to false. */
-  includeHistory?: boolean;
-  /** OPTIONAL: Token budget for generated history. Requires includeHistory. */
-  maxHistoryTokens?: number;
-
-  /** OPTIONAL: Enables model reasoning/thinking mode for this stage. Defaults to false. */
-  reasoning?: boolean;
-  /** OPTIONAL: Execution mode for this stage. Defaults to "batch". */
-  mode?: "batch" | "iter" | "record_transform" | "workflow_delegate" | "lua";
-  /** OPTIONAL: Explicit stage dependencies by stage id/name/key. */
-  dependsOn?: string[];
-  /** OPTIONAL: Minimal conditional execution gate for this stage. */
-  when?: {
-    path: string;
-    equals?: unknown;
-    notEquals?: unknown;
-    any?: unknown[];
-    notAny?: unknown[];
-    /** OPTIONAL: When true, path lookup failures throw an error instead of silently skipping. Defaults to false. */
-    strict?: boolean;
-  };
-  /** OPTIONAL: Per-stage parallelism for iter and record_transform. Defaults to 1. */
-  parallelism?: number;
-
-  /** OPTIONAL: Input source selection for stages with alternate runtime inputs. */
-  input?: {
-    source?: "pipeline_input" | "previous_stage";
-  };
-
-  /** OPTIONAL: Structured transform config for record transformation stages. */
-  transform?: {
-    kind: "conversation_rewrite";
-    conversationsPath: string;
-    roleField: string;
-    contentField: string;
-    targetRoles: string[];
-    /** OPTIONAL: Keep only the N turns immediately before the target turn. */
-    priorTurns?: number;
-    includeOriginalTargetTurn?: boolean;
-    turnPreprocess?: {
-      source: "inline" | "file";
-      code?: string;
-      filePath?: string;
-      runtime?: {
-        functionTimeoutMs?: number;
-        injectObjects?: boolean;
-        enableProxy?: boolean;
-        traceAllocations?: boolean;
-      };
-    };
-    turnPostprocess?: {
-      source: "inline" | "file";
-      code?: string;
-      filePath?: string;
-      runtime?: {
-        functionTimeoutMs?: number;
-        injectObjects?: boolean;
-        enableProxy?: boolean;
-        traceAllocations?: boolean;
-      };
-    };
-    turnWhen?: {
-      path: string;
-      equals?: unknown;
-      notEquals?: unknown;
-      any?: unknown[];
-      notAny?: unknown[];
-    };
-  };
-
-  /** OPTIONAL: Delegated child-workflow execution config. */
-  delegate?: {
-    workflowPath: string;
-    inputFromPath: string;
-    inputAs?: "initial_context" | "pipeline_input";
-    outputFrom?: "final_stage_output" | "stage_key";
-    outputStageKey?: string;
-    outputSelectPath?: string;
-    onFailure?: "fail" | "warn";
-    inheritParentCli?: "none" | "completion" | "all";
-  };
-
-  /** OPTIONAL: Lua execution config for lua stages. */
-  lua?: {
-    source: "inline" | "file";
-    code?: string;
-    filePath?: string;
-    runtime?: {
-      functionTimeoutMs?: number;
-      injectObjects?: boolean;
-      enableProxy?: boolean;
-      traceAllocations?: boolean;
-    };
-  };
-
-  /** OPTIONAL: Declarative typed schema for this stage output. */
-  constrain?: ConstrainSchemaNode;
-
-  /** OPTIONAL: Semantic/content validation rules enforced at runtime. */
-  validate?: {
-    onFailure?: "fail" | "warn";
-    rules: ValidationRule[];
-  };
-
-  /** OPTIONAL: Retry settings for iter and record_transform stages. */
-  retry?: {
-    enabled?: boolean;
-    maxAttempts?: number;
-  };
-
-  // ─── Extra Fields ────────────────────────────────────────────────────
-
-  /** A flexible field that can hold any additional information or metadata relevant to the stage.
-   * This can be used to store any extra data that may be needed for processing or understanding the stage, such as tags, categories, or any other relevant information.
-   * This will be copied into the dataset as-is and can be used for any custom processing or handling as needed.
-   */
-  metadata?: Record<string, any>;
-}
-
-export interface PipelineInput {
-  /** Path to the source dataset file. */
-  path: string;
-  /** OPTIONAL: Dataset file format. Inferred from extension when omitted. */
-  format?: "json" | "jsonl";
-  /** OPTIONAL: Number of records to skip before loading records into the pipeline. */
-  offset?: number;
-  /** OPTIONAL: Maximum number of records to load after offset is applied. */
-  limit?: number;
-  /** OPTIONAL: Input-shape normalization applied after load/slice and before stages run. */
-  remap?: InputRemap;
-  /** OPTIONAL: Dataset read mode. stream is currently supported for JSONL. */
-  readMode?: "eager" | "stream";
-}
-
-export interface PrefixedStringArrayRemap {
-  kind: "prefixed_string_array";
-  sourcePath: string;
-  outputPath?: string;
-  roleField?: string;
-  contentField?: string;
-  prefixes: {
-    user: string;
-    assistant: string;
-    system?: string;
-  };
-  trimContent?: boolean;
-}
-
-export interface AlpacaRemap {
-  kind: "alpaca";
-  instructionField?: string;
-  inputField?: string;
-  outputField?: string;
-  outputPath?: string;
-  roleField?: string;
-  contentField?: string;
-}
-
-export type InputRemap = PrefixedStringArrayRemap | AlpacaRemap;
-
-export interface ValidationRule {
-  name?: string;
-  path?: string;
-  hint?: string;
-  when?: {
-    path?: string;
-    equals?: string | number | boolean;
-    notEquals?: string | number | boolean;
-  };
-  scope?: {
-    includePattern?: {
-      pattern: string;
-      flags?: string;
-    };
-    excludePatterns?: Array<{
-      pattern: string;
-      flags?: string;
-    }>;
-  };
-  similarity?: {
-    mode?: "fast" | "detailed";
-  };
-  kind:
-    | "contains"
-    | "not_contains"
-    | "regex"
-    | "not_regex"
-    | "min_length"
-    | "max_length"
-    | "equals"
-    | "not_equals"
-    | "must_change_from_path"
-    | "must_change_from_ref"
-    | "not_equal_to_path"
-    | "min_similarity_to_path"
-    | "max_similarity_to_path"
-    | "not_equal_to_ref"
-    | "min_similarity_to_ref"
-    | "max_similarity_to_ref"
-    | "array_min_length"
-    | "array_max_length";
-  value?: string | number | boolean | null;
-  pattern?: string;
-  flags?: string;
-  otherPath?: string;
-  ref?: string;
-  threshold?: number;
-}
-
-export type ConstrainPrimitiveValue = string | number | boolean | null;
-
-export type ConstrainSchemaNode =
-  | {
-    type: "string";
-    minLength?: number;
-    maxLength?: number;
-    pattern?: string;
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "number";
-    min?: number;
-    max?: number;
-    int?: boolean;
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "boolean";
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "literal";
-    value: ConstrainPrimitiveValue;
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "enum";
-    values: ConstrainPrimitiveValue[];
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "array";
-    items: ConstrainSchemaNode;
-    minItems?: number;
-    maxItems?: number;
-    optional?: boolean;
-    nullable?: boolean;
-  }
-  | {
-    type: "object";
-    shape: Record<string, ConstrainSchemaNode>;
-    additionalProperties?: boolean;
-    optional?: boolean;
-    nullable?: boolean;
-  };
-
-export interface PipelineDocument {
-  /** OPTIONAL: Schema/document version. */
-  version?: string | number;
-  /** OPTIONAL: Pipeline name. */
-  name?: string;
-  /** OPTIONAL: Pipeline description. */
-  description?: string;
-  /** OPTIONAL: Default model for this pipeline run. */
-  model?: string;
-  /** OPTIONAL: OpenAI-compatible base endpoint for this pipeline run. */
-  endpoint?: string;
-  /** OPTIONAL: Provider selection. Defaults to openai when omitted. */
-  provider?: PipelineProvider;
-  /** OPTIONAL: Vibes structured-output strategy for constrained stages. Defaults to native. */
-  structuredOutputMode?: StructuredOutputMode;
-  /** OPTIONAL: Transport-level reasoning protocol. Defaults to off when omitted. */
-  reasoningMode?: PipelineReasoningMode;
-  /** OPTIONAL: Provider-specific reasoning effort forwarded when stage reasoning is enabled. */
-  reasoningEffort?: string;
-  /** OPTIONAL: Environment variable name containing an API key for the endpoint. */
-  apiKeyEnv?: string;
-  /** OPTIONAL: HTTP-Referer header value for OpenAI-compatible provider attribution. */
-  httpReferer?: string;
-  /** OPTIONAL: X-Title header value for OpenAI-compatible provider attribution. */
-  xTitle?: string;
-  /** OPTIONAL: Default max token budget for model completions in this pipeline run. */
-  maxTokens?: number;
-  /** OPTIONAL: Default completion temperature for this pipeline run. */
-  temperature?: number;
-  /** OPTIONAL: Default context window for provider backends that support it. */
-  numCtx?: number;
-  /** OPTIONAL: Default nucleus sampling probability for completions. */
-  topP?: number;
-  /** OPTIONAL: Default top-k sampling limit for completions. */
-  topK?: number;
-  /** OPTIONAL: Default minimum probability threshold for completions. */
-  minP?: number;
-  /** OPTIONAL: Source dataset input definition for transform pipelines. */
-  input?: PipelineInput;
-  /** OPTIONAL: Output directory where final JSONL is written. Defaults to ./output. */
-  outputDir?: string;
-  /** OPTIONAL: Repeat the whole workflow run this many times. Defaults to 1. */
-  repeat?: number;
-  /** OPTIONAL: Workflow-level default Lua runtime options for lua stages. */
-  luaRuntime?: {
-    functionTimeoutMs?: number;
-    injectObjects?: boolean;
-    enableProxy?: boolean;
-    traceAllocations?: boolean;
-  };
-  /** Ordered stage definitions that form the pipeline. */
-  stages: Stage[];
-}
-
 export const TurnExampleSchema = z.object({
   input: z.union([z.string(), z.array(z.string())]),
   output: z.union([z.string(), z.array(z.string())]),
@@ -450,24 +57,46 @@ const StageWhenSchema = z.object({
   }
 });
 
-function createEmbeddedLuaSchema(hookName: string) {
+const TurnWhenSchema = z.object({
+  path: z.string().min(1),
+  equals: z.unknown().optional(),
+  notEquals: z.unknown().optional(),
+  any: z.array(z.unknown()).min(1).optional(),
+  notAny: z.array(z.unknown()).min(1).optional(),
+}).strict().superRefine((value, ctx) => {
+  const operatorCount = Number(value.equals !== undefined) +
+    Number(value.notEquals !== undefined) +
+    Number(value.any !== undefined) +
+    Number(value.notAny !== undefined);
+  if (operatorCount !== 1) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "turnWhen requires exactly one of equals, notEquals, any, or notAny",
+    });
+  }
+});
+
+export const LuaRuntimeOptionsSchema = z.object({
+  functionTimeoutMs: z.number().int().nonnegative().optional(),
+  injectObjects: z.boolean().optional(),
+  enableProxy: z.boolean().optional(),
+  traceAllocations: z.boolean().optional(),
+}).strict();
+
+function createLuaBlockSchema(blockName: string) {
   return z.object({
     source: z.enum(["inline", "file"]),
     code: z.string().min(1).optional(),
     filePath: z.string().min(1).optional(),
-    runtime: z.object({
-      functionTimeoutMs: z.number().int().nonnegative().optional(),
-      injectObjects: z.boolean().optional(),
-      enableProxy: z.boolean().optional(),
-      traceAllocations: z.boolean().optional(),
-    }).strict().optional(),
+    runtime: LuaRuntimeOptionsSchema.optional(),
   }).strict().superRefine((value, ctx) => {
     if (value.source === "inline") {
       if (!value.code?.trim()) {
         ctx.addIssue({
           code: "custom",
           message:
-            `${hookName}.code is required when ${hookName}.source is inline`,
+            `${blockName}.code is required when ${blockName}.source is inline`,
           path: ["code"],
         });
       }
@@ -475,7 +104,7 @@ function createEmbeddedLuaSchema(hookName: string) {
         ctx.addIssue({
           code: "custom",
           message:
-            `${hookName}.filePath is not allowed when ${hookName}.source is inline`,
+            `${blockName}.filePath is not allowed when ${blockName}.source is inline`,
           path: ["filePath"],
         });
       }
@@ -486,7 +115,7 @@ function createEmbeddedLuaSchema(hookName: string) {
         ctx.addIssue({
           code: "custom",
           message:
-            `${hookName}.filePath is required when ${hookName}.source is file`,
+            `${blockName}.filePath is required when ${blockName}.source is file`,
           path: ["filePath"],
         });
       }
@@ -494,7 +123,7 @@ function createEmbeddedLuaSchema(hookName: string) {
         ctx.addIssue({
           code: "custom",
           message:
-            `${hookName}.code is not allowed when ${hookName}.source is file`,
+            `${blockName}.code is not allowed when ${blockName}.source is file`,
           path: ["code"],
         });
       }
@@ -502,10 +131,9 @@ function createEmbeddedLuaSchema(hookName: string) {
   });
 }
 
-const EmbeddedLuaSchema = createEmbeddedLuaSchema("turnPreprocess");
-const TurnPostprocessEmbeddedLuaSchema = createEmbeddedLuaSchema(
-  "turnPostprocess",
-);
+const TurnPreprocessLuaSchema = createLuaBlockSchema("turnPreprocess");
+const TurnPostprocessLuaSchema = createLuaBlockSchema("turnPostprocess");
+export const LuaStageSchema = createLuaBlockSchema("lua");
 
 export const ConversationRewriteTransformSchema = z.object({
   kind: z.literal("conversation_rewrite"),
@@ -516,9 +144,9 @@ export const ConversationRewriteTransformSchema = z.object({
   /** OPTIONAL: Keep only the N turns immediately before the target turn. */
   priorTurns: z.number().int().min(0).optional(),
   includeOriginalTargetTurn: z.boolean().optional(),
-  turnPreprocess: EmbeddedLuaSchema.optional(),
-  turnPostprocess: TurnPostprocessEmbeddedLuaSchema.optional(),
-  turnWhen: StageWhenSchema.optional(),
+  turnPreprocess: TurnPreprocessLuaSchema.optional(),
+  turnPostprocess: TurnPostprocessLuaSchema.optional(),
+  turnWhen: TurnWhenSchema.optional(),
 }).strict();
 
 export const WorkflowDelegateSchema = z.object({
@@ -544,54 +172,6 @@ export const WorkflowDelegateSchema = z.object({
   }
 });
 
-export const LuaRuntimeOptionsSchema = z.object({
-  functionTimeoutMs: z.number().int().nonnegative().optional(),
-  injectObjects: z.boolean().optional(),
-  enableProxy: z.boolean().optional(),
-  traceAllocations: z.boolean().optional(),
-}).strict();
-
-export const LuaStageSchema = z.object({
-  source: z.enum(["inline", "file"]),
-  code: z.string().min(1).optional(),
-  filePath: z.string().min(1).optional(),
-  runtime: LuaRuntimeOptionsSchema.optional(),
-}).strict().superRefine((value, ctx) => {
-  if (value.source === "inline") {
-    if (!value.code?.trim()) {
-      ctx.addIssue({
-        code: "custom",
-        message: "lua.code is required when lua.source is inline",
-        path: ["code"],
-      });
-    }
-    if (value.filePath !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "lua.filePath is not allowed when lua.source is inline",
-        path: ["filePath"],
-      });
-    }
-  }
-
-  if (value.source === "file") {
-    if (!value.filePath?.trim()) {
-      ctx.addIssue({
-        code: "custom",
-        message: "lua.filePath is required when lua.source is file",
-        path: ["filePath"],
-      });
-    }
-    if (value.code !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "lua.code is not allowed when lua.source is file",
-        path: ["code"],
-      });
-    }
-  }
-});
-
 const PrefixedStringArrayRemapSchema = z.object({
   kind: z.literal("prefixed_string_array"),
   sourcePath: z.string().min(1),
@@ -604,7 +184,17 @@ const PrefixedStringArrayRemapSchema = z.object({
     system: z.string().min(1).optional(),
   }).strict(),
   trimContent: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  const roleField = value.roleField ?? "from";
+  const contentField = value.contentField ?? "value";
+  if (roleField === contentField) {
+    ctx.addIssue({
+      code: "custom",
+      message: "remap roleField and contentField must be distinct",
+      path: ["contentField"],
+    });
+  }
+});
 
 const AlpacaRemapSchema = z.object({
   kind: z.literal("alpaca"),
@@ -614,7 +204,17 @@ const AlpacaRemapSchema = z.object({
   outputPath: z.string().min(1).optional(),
   roleField: z.string().min(1).optional(),
   contentField: z.string().min(1).optional(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  const roleField = value.roleField ?? "from";
+  const contentField = value.contentField ?? "value";
+  if (roleField === contentField) {
+    ctx.addIssue({
+      code: "custom",
+      message: "remap roleField and contentField must be distinct",
+      path: ["contentField"],
+    });
+  }
+});
 
 export const InputRemapSchema = z.discriminatedUnion("kind", [
   PrefixedStringArrayRemapSchema,
@@ -636,12 +236,12 @@ export const ValidationWhenSchema = z.object({
   }
 });
 
-const ValidationRuleBaseSchema = z.object({
+const ValidationRuleBaseShape = {
   name: z.string().min(1).optional(),
   path: z.string().min(1).optional(),
   hint: z.string().min(1).optional(),
   when: ValidationWhenSchema.optional(),
-});
+};
 
 const ValidationScopedPatternSchema = z.object({
   pattern: z.string().min(1),
@@ -660,122 +260,132 @@ const ValidationScopeSchema = z.object({
   }
 });
 
-const ValidationRuleContainsSchema = ValidationRuleBaseSchema.extend({
+const ValidationSimilaritySchema = z.object({
+  mode: z.enum(["fast", "detailed"]).optional(),
+}).strict().optional();
+
+const ValidationRuleContainsSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("contains"),
   value: z.string(),
 });
 
-const ValidationRuleNotContainsSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleNotContainsSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("not_contains"),
   value: z.string(),
 });
 
-const ValidationRuleRegexSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleRegexSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("regex"),
   pattern: z.string(),
   flags: z.string().optional(),
 });
 
-const ValidationRuleNotRegexSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleNotRegexSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("not_regex"),
   pattern: z.string(),
   flags: z.string().optional(),
 });
 
-const ValidationRuleMinLengthSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMinLengthSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("min_length"),
   value: z.number().int().nonnegative(),
 });
 
-const ValidationRuleMaxLengthSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMaxLengthSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("max_length"),
   value: z.number().int().nonnegative(),
 });
 
-const ValidationRuleEqualsSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleEqualsSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("equals"),
   value: z.union([z.string(), z.number(), z.boolean(), z.null()]),
 });
 
-const ValidationRuleNotEqualsSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleNotEqualsSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("not_equals"),
   value: z.union([z.string(), z.number(), z.boolean(), z.null()]),
 });
 
-const ValidationRuleMustChangeFromPathSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMustChangeFromPathSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("must_change_from_path"),
   otherPath: z.string().min(1),
   scope: ValidationScopeSchema.optional(),
 });
 
-const ValidationRuleMustChangeFromRefSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMustChangeFromRefSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("must_change_from_ref"),
   ref: z.string().min(1),
   scope: ValidationScopeSchema.optional(),
 });
 
-const ValidationRuleNotEqualToPathSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleNotEqualToPathSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("not_equal_to_path"),
   otherPath: z.string().min(1),
   scope: ValidationScopeSchema.optional(),
 });
 
-const ValidationRuleMaxSimilarityToPathSchema = ValidationRuleBaseSchema.extend(
-  {
-    kind: z.literal("max_similarity_to_path"),
-    otherPath: z.string().min(1),
-    threshold: z.number().min(0).max(1),
-    scope: ValidationScopeSchema.optional(),
-    similarity: z.object({
-      mode: z.enum(["fast", "detailed"]).optional(),
-    }).strict().optional(),
-  },
-);
+const ValidationRuleMaxSimilarityToPathSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
+  kind: z.literal("max_similarity_to_path"),
+  otherPath: z.string().min(1),
+  threshold: z.number().min(0).max(1),
+  scope: ValidationScopeSchema.optional(),
+  similarity: ValidationSimilaritySchema,
+});
 
-const ValidationRuleMinSimilarityToPathSchema = ValidationRuleBaseSchema.extend(
-  {
-    kind: z.literal("min_similarity_to_path"),
-    otherPath: z.string().min(1),
-    threshold: z.number().min(0).max(1),
-    scope: ValidationScopeSchema.optional(),
-    similarity: z.object({
-      mode: z.enum(["fast", "detailed"]).optional(),
-    }).strict().optional(),
-  },
-);
+const ValidationRuleMinSimilarityToPathSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
+  kind: z.literal("min_similarity_to_path"),
+  otherPath: z.string().min(1),
+  threshold: z.number().min(0).max(1),
+  scope: ValidationScopeSchema.optional(),
+  similarity: ValidationSimilaritySchema,
+});
 
-const ValidationRuleNotEqualToRefSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleNotEqualToRefSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("not_equal_to_ref"),
   ref: z.string().min(1),
   scope: ValidationScopeSchema.optional(),
 });
 
-const ValidationRuleMaxSimilarityToRefSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMaxSimilarityToRefSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("max_similarity_to_ref"),
   ref: z.string().min(1),
   threshold: z.number().min(0).max(1),
   scope: ValidationScopeSchema.optional(),
-  similarity: z.object({
-    mode: z.enum(["fast", "detailed"]).optional(),
-  }).strict().optional(),
+  similarity: ValidationSimilaritySchema,
 });
 
-const ValidationRuleMinSimilarityToRefSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleMinSimilarityToRefSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("min_similarity_to_ref"),
   ref: z.string().min(1),
   threshold: z.number().min(0).max(1),
   scope: ValidationScopeSchema.optional(),
-  similarity: z.object({
-    mode: z.enum(["fast", "detailed"]).optional(),
-  }).strict().optional(),
+  similarity: ValidationSimilaritySchema,
 });
 
-const ValidationRuleArrayMinLengthSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleArrayMinLengthSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("array_min_length"),
   value: z.number().int().nonnegative(),
 });
 
-const ValidationRuleArrayMaxLengthSchema = ValidationRuleBaseSchema.extend({
+const ValidationRuleArrayMaxLengthSchema = z.strictObject({
+  ...ValidationRuleBaseShape,
   kind: z.literal("array_max_length"),
   value: z.number().int().nonnegative(),
 });
@@ -829,48 +439,159 @@ const ConstrainPrimitiveValueSchema = z.union([
   z.null(),
 ]);
 
-const ConstrainNodeBaseSchema = z.object({
+export type ConstrainPrimitiveValue = z.infer<
+  typeof ConstrainPrimitiveValueSchema
+>;
+
+export type ConstrainSchemaNode =
+  | {
+    type: "string";
+    minLength?: number;
+    maxLength?: number;
+    pattern?: string;
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "number";
+    min?: number;
+    max?: number;
+    int?: boolean;
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "boolean";
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "literal";
+    value: ConstrainPrimitiveValue;
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "enum";
+    values: ConstrainPrimitiveValue[];
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "array";
+    items: ConstrainSchemaNode;
+    minItems?: number;
+    maxItems?: number;
+    optional?: boolean;
+    nullable?: boolean;
+  }
+  | {
+    type: "object";
+    shape: Record<string, ConstrainSchemaNode>;
+    additionalProperties?: boolean;
+    optional?: boolean;
+    nullable?: boolean;
+  };
+
+const ConstrainNodeBaseShape = {
   optional: z.boolean().optional(),
   nullable: z.boolean().optional(),
-});
+};
 
-const ConstrainSchemaNodeSchema: z.ZodType<ConstrainSchemaNode> = z.lazy(() =>
-  z.discriminatedUnion("type", [
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("string"),
-      minLength: z.number().int().nonnegative().optional(),
-      maxLength: z.number().int().nonnegative().optional(),
-      pattern: z.string().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("number"),
-      min: z.number().optional(),
-      max: z.number().optional(),
-      int: z.boolean().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("boolean"),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("literal"),
-      value: ConstrainPrimitiveValueSchema,
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("enum"),
-      values: z.array(ConstrainPrimitiveValueSchema).min(1),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("array"),
-      items: ConstrainSchemaNodeSchema,
-      minItems: z.number().int().nonnegative().optional(),
-      maxItems: z.number().int().nonnegative().optional(),
-    }).strict(),
-    ConstrainNodeBaseSchema.extend({
-      type: z.literal("object"),
-      shape: z.record(z.string().min(1), ConstrainSchemaNodeSchema),
-      additionalProperties: z.boolean().optional(),
-    }).strict(),
-  ])
+export const ConstrainSchemaNodeSchema: z.ZodType<ConstrainSchemaNode> = z.lazy(
+  () =>
+    z.discriminatedUnion("type", [
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("string"),
+        minLength: z.number().int().nonnegative().optional(),
+        maxLength: z.number().int().nonnegative().optional(),
+        pattern: z.string().optional(),
+      }).superRefine((value, ctx) => {
+        if (
+          value.minLength !== undefined &&
+          value.maxLength !== undefined &&
+          value.minLength > value.maxLength
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message: "constrain string minLength must be <= maxLength",
+            path: ["maxLength"],
+          });
+        }
+        if (value.pattern !== undefined) {
+          try {
+            new RegExp(value.pattern);
+          } catch (error) {
+            ctx.addIssue({
+              code: "custom",
+              message: `constrain string has invalid regex pattern: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+              path: ["pattern"],
+            });
+          }
+        }
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("number"),
+        min: z.number().optional(),
+        max: z.number().optional(),
+        int: z.boolean().optional(),
+      }).superRefine((value, ctx) => {
+        if (
+          value.min !== undefined &&
+          value.max !== undefined &&
+          value.min > value.max
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message: "constrain number min must be <= max",
+            path: ["max"],
+          });
+        }
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("boolean"),
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("literal"),
+        value: ConstrainPrimitiveValueSchema,
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("enum"),
+        values: z.array(ConstrainPrimitiveValueSchema).min(1),
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("array"),
+        items: ConstrainSchemaNodeSchema,
+        minItems: z.number().int().nonnegative().optional(),
+        maxItems: z.number().int().nonnegative().optional(),
+      }).superRefine((value, ctx) => {
+        if (
+          value.minItems !== undefined &&
+          value.maxItems !== undefined &&
+          value.minItems > value.maxItems
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message: "constrain array minItems must be <= maxItems",
+            path: ["maxItems"],
+          });
+        }
+      }),
+      z.strictObject({
+        ...ConstrainNodeBaseShape,
+        type: z.literal("object"),
+        shape: z.record(z.string().min(1), ConstrainSchemaNodeSchema),
+        additionalProperties: z.boolean().optional(),
+      }),
+    ]),
 );
 
 export const StageSchema = z.object({
@@ -909,9 +630,10 @@ export const StageSchema = z.object({
   constrain: ConstrainSchemaNodeSchema.optional(),
   validate: StageValidateSchema,
   retry: StageRetrySchema,
-  metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict().superRefine((value, ctx) => {
-  if (value.mode === "record_transform" && !value.transform) {
+  const mode = value.mode ?? "batch";
+
+  if (mode === "record_transform" && !value.transform) {
     ctx.addIssue({
       code: "custom",
       message: "record_transform stages require a transform block",
@@ -919,7 +641,7 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.mode !== "record_transform" && value.transform) {
+  if (mode !== "record_transform" && value.transform) {
     ctx.addIssue({
       code: "custom",
       message: "transform is only supported for record_transform stages",
@@ -927,7 +649,7 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.mode === "workflow_delegate" && !value.delegate) {
+  if (mode === "workflow_delegate" && !value.delegate) {
     ctx.addIssue({
       code: "custom",
       message: "workflow_delegate stages require a delegate block",
@@ -935,7 +657,7 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.mode !== "workflow_delegate" && value.delegate) {
+  if (mode !== "workflow_delegate" && value.delegate) {
     ctx.addIssue({
       code: "custom",
       message: "delegate is only supported for workflow_delegate stages",
@@ -943,7 +665,7 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.mode === "lua" && !value.lua) {
+  if (mode === "lua" && !value.lua) {
     ctx.addIssue({
       code: "custom",
       message: "lua stages require a lua block",
@@ -951,11 +673,38 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.mode !== "lua" && value.lua) {
+  if (mode !== "lua" && value.lua) {
     ctx.addIssue({
       code: "custom",
       message: "lua is only supported for lua stages",
       path: ["lua"],
+    });
+  }
+
+  if (
+    value.constrain &&
+    (mode === "record_transform" || mode === "workflow_delegate")
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: `constrain is not supported for ${mode} stages`,
+      path: ["constrain"],
+    });
+  }
+
+  if (value.validate && mode === "workflow_delegate") {
+    ctx.addIssue({
+      code: "custom",
+      message: "validate is not supported for workflow_delegate stages",
+      path: ["validate"],
+    });
+  }
+
+  if (value.retry && (mode === "lua" || mode === "workflow_delegate")) {
+    ctx.addIssue({
+      code: "custom",
+      message: `retry is not supported for ${mode} stages`,
+      path: ["retry"],
     });
   }
 
@@ -979,11 +728,12 @@ export const StageSchema = z.object({
     });
   }
 
-  if (value.includeHistory && (value.mode ?? "batch") === "batch") {
+  if (
+    value.includeHistory && (mode === "batch" || mode === "workflow_delegate")
+  ) {
     ctx.addIssue({
       code: "custom",
-      message:
-        "includeHistory is not supported for batch stages; a batch stage makes a single model call, so there is no prior turn to accumulate",
+      message: `includeHistory is not supported for ${mode} stages`,
       path: ["includeHistory"],
     });
   }
@@ -1008,7 +758,23 @@ export const PipelineInputSchema = z.object({
   offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().nonnegative().optional(),
   remap: InputRemapSchema.optional(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.readMode === "stream") {
+    const inferredFormat = value.format ??
+      (value.path.toLowerCase().endsWith(".json")
+        ? "json"
+        : value.path.toLowerCase().endsWith(".jsonl")
+        ? "jsonl"
+        : undefined);
+    if (inferredFormat === "json") {
+      ctx.addIssue({
+        code: "custom",
+        message: "readMode=stream is only supported for jsonl input",
+        path: ["readMode"],
+      });
+    }
+  }
+});
 
 export const PipelineDocumentSchema = z.object({
   version: z.union([z.string(), z.number()]).optional(),
@@ -1026,7 +792,7 @@ export const PipelineDocumentSchema = z.object({
   xTitle: z.string().min(1).optional(),
   maxTokens: z.number().int().nonnegative().optional(),
   temperature: z.number().optional(),
-  numCtx: z.number().int().nonnegative().optional(),
+  numCtx: z.number().int().positive().optional(),
   topP: z.number().optional(),
   topK: z.number().int().nonnegative().optional(),
   minP: z.number().optional(),
@@ -1036,14 +802,44 @@ export const PipelineDocumentSchema = z.object({
   luaRuntime: LuaRuntimeOptionsSchema.optional(),
   stages: z.array(StageSchema).min(1),
 }).strict().superRefine((value, ctx) => {
+  if (value.name !== undefined) {
+    const trimmed = value.name.trim();
+    if (!trimmed) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Pipeline name must not be empty",
+        path: ["name"],
+      });
+    } else if (/[\\/]/.test(trimmed)) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Pipeline name must not contain path separators because it is used for artifact filenames",
+        path: ["name"],
+      });
+    }
+  }
+
   const seen = new Set<string>();
   const seenIds = new Set<string>();
+  const seenResolvedKeys = new Set<string>();
   const resolvedKeys = value.stages.map((stage, index) =>
     stage.id?.trim() || stage.name?.trim() || `stage-${index + 1}`
   );
   const resolvedKeySet = new Set(resolvedKeys);
 
   value.stages.forEach((stage, index) => {
+    const resolvedKey = resolvedKeys[index];
+    if (seenResolvedKeys.has(resolvedKey)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Duplicate resolved stage key: ${resolvedKey}`,
+        path: ["stages", index],
+      });
+    } else {
+      seenResolvedKeys.add(resolvedKey);
+    }
+
     if (stage.id) {
       if (seenIds.has(stage.id)) {
         ctx.addIssue({
@@ -1056,22 +852,24 @@ export const PipelineDocumentSchema = z.object({
       }
     }
 
-    if (!stage.name) return;
-    if (seen.has(stage.name)) {
-      ctx.addIssue({
-        code: "custom",
-        message: `Duplicate stage name: ${stage.name}`,
-        path: ["stages", index, "name"],
-      });
-      return;
+    if (stage.name) {
+      if (seen.has(stage.name)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate stage name: ${stage.name}`,
+          path: ["stages", index, "name"],
+        });
+      } else {
+        seen.add(stage.name);
+      }
     }
-    seen.add(stage.name);
   });
 
   value.stages.forEach((stage, index) => {
     if (stage.dependsOn?.length) {
       for (const dep of stage.dependsOn) {
-        if (!resolvedKeySet.has(dep)) {
+        const trimmedDep = dep.trim();
+        if (!resolvedKeySet.has(trimmedDep)) {
           ctx.addIssue({
             code: "custom",
             message: `Unknown stage dependency '${dep}'`,
@@ -1081,7 +879,22 @@ export const PipelineDocumentSchema = z.object({
       }
     }
 
-    if (stage.mode === "record_transform") {
+    const mode = stage.mode ?? "batch";
+    const hasDependencies = (stage.dependsOn?.length ?? 0) > 0 || index > 0;
+
+    if (
+      mode === "batch" && stage.input?.source === "pipeline_input" &&
+      !value.input
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "batch stages using pipeline_input require pipeline.input to be configured",
+        path: ["stages", index, "input", "source"],
+      });
+    }
+
+    if (mode === "record_transform") {
       const source = stage.input?.source ??
         (index === 0 ? "pipeline_input" : "previous_stage");
 
@@ -1095,9 +908,9 @@ export const PipelineDocumentSchema = z.object({
       }
     }
 
-    if (stage.mode === "lua") {
+    if (mode === "lua") {
       const source = stage.input?.source ??
-        (index > 0
+        (hasDependencies
           ? "previous_stage"
           : value.input
           ? "pipeline_input"
@@ -1112,7 +925,7 @@ export const PipelineDocumentSchema = z.object({
         });
       }
 
-      if (source === "previous_stage" && index === 0) {
+      if (source === "previous_stage" && !hasDependencies) {
         ctx.addIssue({
           code: "custom",
           message:
@@ -1125,10 +938,22 @@ export const PipelineDocumentSchema = z.object({
 });
 
 export type TurnExampleInput = z.infer<typeof TurnExampleSchema>;
+export type TurnExample = TurnExampleInput;
+export type StagePromptTemplates = z.infer<typeof StagePromptTemplatesSchema>;
+export type SyntheticHistoryTurn = z.infer<typeof SyntheticHistoryTurnSchema>;
 export type StageInput = z.infer<typeof StageSchema>;
+export type Stage = StageInput;
 export type PipelineInputConfig = z.infer<typeof PipelineInputSchema>;
+export type PipelineInput = PipelineInputConfig;
 export type ValidationRuleInput = z.infer<typeof ValidationRuleSchema>;
+export type ValidationRule = ValidationRuleInput;
 export type StageValidateInput = z.infer<typeof StageValidateSchema>;
+export type PrefixedStringArrayRemap = z.infer<
+  typeof PrefixedStringArrayRemapSchema
+>;
+export type AlpacaRemap = z.infer<typeof AlpacaRemapSchema>;
 export type InputRemapInput = z.infer<typeof InputRemapSchema>;
+export type InputRemap = InputRemapInput;
 export type LuaRuntimeOptionsInput = z.infer<typeof LuaRuntimeOptionsSchema>;
 export type PipelineDocumentInput = z.infer<typeof PipelineDocumentSchema>;
+export type PipelineDocument = PipelineDocumentInput;

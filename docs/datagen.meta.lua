@@ -77,6 +77,8 @@
 ---@field think? boolean
 ---Transport reasoning mode used by Datagen compatibility layers.
 ---@field reasoning_mode? DatagenReasoningMode
+---Provider-specific reasoning effort forwarded when reasoning is enabled.
+---@field reasoning_effort? string
 
 ---Retry settings for `LLM.withRetry` and `LLM.generateObjectWithRetry`.
 ---@class DatagenLLMRetryOptions
@@ -175,7 +177,7 @@
 ---@class DatagenRegexMatch
 ---Full matched text.
 ---@field value string
----1-based byte/string index of the match start.
+---1-based UTF-8 byte index of the match start.
 ---@field index integer
 ---Positional capture groups, in pattern order. Missing optional captures are `nil`/null.
 ---@field captures (string|nil)[]

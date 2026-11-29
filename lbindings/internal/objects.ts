@@ -6,6 +6,8 @@ import {
   setValueAtPathCreate,
 } from "../../lib/ObjectPath.ts";
 
+const FORBIDDEN_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function deepMerge(a: unknown, b: unknown): unknown {
   if (!isRecord(a) || !isRecord(b)) {
     return structuredClone(b);
@@ -13,7 +15,10 @@ export function deepMerge(a: unknown, b: unknown): unknown {
 
   const out = structuredClone(a);
   for (const [key, value] of Object.entries(b)) {
-    const existing = out[key];
+    if (FORBIDDEN_MERGE_KEYS.has(key)) {
+      throw new Error(`Forbidden object key '${key}' in Object.merge`);
+    }
+    const existing = Object.hasOwn(out, key) ? out[key] : undefined;
     out[key] = isRecord(existing) && isRecord(value)
       ? deepMerge(existing, value)
       : structuredClone(value);

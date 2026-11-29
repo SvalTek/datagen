@@ -1,8 +1,4 @@
-import {
-  Agent,
-  MaxRetriesError,
-  tokenTrimHistoryProcessor,
-} from "@vibesjs/sdk";
+import { Agent, MaxRetriesError } from "@vibesjs/sdk";
 import {
   type LanguageModel,
   type ModelMessage,
@@ -16,6 +12,7 @@ import {
   normalizeOpenAiEndpoint,
   toVibesModelSettings,
 } from "./model_factory.ts";
+import { trimHistoryPreservingCurrentTurn } from "./generated_history.ts";
 import type {
   LlmExecutionHooks,
   LlmExecutor,
@@ -91,11 +88,13 @@ function extractReasoning(messages: ModelMessage[]): string {
     for (const part of message.content) {
       if (!part || typeof part !== "object") continue;
       const record = part as Record<string, unknown>;
-      if (
-        (record.type === "reasoning" || record.type === "reasoning-delta") &&
-        typeof record.text === "string"
-      ) {
+      if (record.type === "reasoning" && typeof record.text === "string") {
         chunks.push(record.text);
+      } else if (
+        record.type === "reasoning-delta" &&
+        typeof record.delta === "string"
+      ) {
+        chunks.push(record.delta);
       }
     }
   }
@@ -121,8 +120,74 @@ function baseMetadata(
 
 function historyProcessors(request: LlmRequestBase) {
   return request.historyTokenBudget !== undefined
-    ? [tokenTrimHistoryProcessor(request.historyTokenBudget)]
+    ? [trimHistoryPreservingCurrentTurn(request.historyTokenBudget)]
     : [];
+}
+
+function combineAbortSignals(
+  signals: Array<AbortSignal | undefined>,
+): AbortSignal | undefined {
+  const active = signals.filter((signal): signal is AbortSignal =>
+    signal !== undefined
+  );
+  if (active.length === 0) return undefined;
+  if (active.length === 1) return active[0];
+  return AbortSignal.any(active);
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException(
+    typeof reason === "string" && reason ? reason : "Operation aborted",
+    "AbortError",
+  );
+}
+
+function normalizeStreamError(error: unknown): Error {
+  if (error instanceof Error) return error;
+  if (typeof error === "string") return new Error(error);
+  if (error && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    const nested = record.error && typeof record.error === "object"
+      ? record.error as Record<string, unknown>
+      : undefined;
+    const message = typeof record.message === "string"
+      ? record.message
+      : typeof nested?.message === "string"
+        ? nested.message
+        : JSON.stringify(error);
+    const wrapped = new Error(message) as Error & {
+      statusCode?: unknown;
+      code?: unknown;
+      cause?: unknown;
+    };
+    const statusCode = record.statusCode ?? record.status ??
+      nested?.statusCode ?? nested?.status;
+    if (statusCode !== undefined) wrapped.statusCode = statusCode;
+    const code = record.code ?? nested?.code;
+    if (code !== undefined) wrapped.code = code;
+    wrapped.cause = error;
+    return wrapped;
+  }
+  return new Error(String(error ?? "Stream failed"));
+}
+
+function extractGeneratedText(
+  content: Array<{ type: string; text?: string; input?: unknown }>,
+): string {
+  const textParts = content
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text as string);
+  if (textParts.length > 0) {
+    return textParts.join("");
+  }
+  const toolParts = content
+    .filter((part) => part.type === "tool-call" && part.input !== undefined)
+    .map((part) =>
+      typeof part.input === "string" ? part.input : JSON.stringify(part.input)
+    );
+  return toolParts.join("");
 }
 
 // Vibes' run results omit termination information. Observe it at the model
@@ -141,19 +206,35 @@ function observeTermination(
   };
   let text = "";
   let streamFailure: unknown;
-  const finish = (reason: { unified: string; raw?: string }, usage: {
-    inputTokens: { total?: number };
-    outputTokens: { total?: number };
-  }) => {
+
+  const resolveRequestSignal = (
+    paramsSignal: AbortSignal | undefined,
+  ): AbortSignal | undefined =>
+    combineAbortSignals([
+      paramsSignal,
+      request.abortSignal,
+      request.timeoutMs !== undefined && request.timeoutMs > 0
+        ? AbortSignal.timeout(request.timeoutMs)
+        : undefined,
+    ]);
+
+  const finish = (
+    reason: { unified: string; raw?: string },
+    usage?: {
+      inputTokens?: { total?: number };
+      outputTokens?: { total?: number };
+    },
+  ) => {
     metadata.finishReason = reason.unified;
     metadata.rawFinishReason = reason.raw;
-    const inputTokens = usage.inputTokens.total ?? 0;
-    const outputTokens = usage.outputTokens.total ?? 0;
+    const inputTokens = usage?.inputTokens?.total ?? 0;
+    const outputTokens = usage?.outputTokens?.total ?? 0;
+    const requests = metadata.usage.requests + 1;
     metadata.usage = {
       inputTokens,
       outputTokens,
       totalTokens: inputTokens + outputTokens,
-      requests: metadata.usage.requests + 1,
+      requests,
     };
     if (reason.unified === "length") {
       throw new LlmTruncatedOutputError(text, {
@@ -162,13 +243,17 @@ function observeTermination(
           inputTokens,
           outputTokens,
           totalTokens: inputTokens + outputTokens,
-          requests: 1,
+          requests,
         },
       });
     }
   };
+
   return {
     metadata,
+    get lastText() {
+      return text;
+    },
     get streamFailure() {
       return streamFailure;
     },
@@ -176,15 +261,33 @@ function observeTermination(
       model,
       middleware: {
         specificationVersion: "v3",
-        async wrapGenerate({ doGenerate }) {
+        transformParams({ params }) {
+          const mergedSignal = resolveRequestSignal(params.abortSignal);
+          return Promise.resolve(
+            mergedSignal ? { ...params, abortSignal: mergedSignal } : params,
+          );
+        },
+        async wrapGenerate({ doGenerate, params }) {
+          text = "";
+          streamFailure = undefined;
+          if (params.abortSignal?.aborted) {
+            throw toAbortError(params.abortSignal);
+          }
           const result = await doGenerate();
-          text = result.content.filter((part) => part.type === "text").map(
-            (part) => part.text,
-          ).join("");
+          text = extractGeneratedText(
+            result.content as Array<
+              { type: string; text?: string; input?: unknown }
+            >,
+          );
           finish(result.finishReason, result.usage);
           return result;
         },
-        async wrapStream({ doStream }) {
+        async wrapStream({ doStream, params }) {
+          text = "";
+          streamFailure = undefined;
+          if (params.abortSignal?.aborted) {
+            throw toAbortError(params.abortSignal);
+          }
           const result = await Promise.resolve(doStream()).catch((error) => {
             streamFailure = error;
             throw error;
@@ -217,7 +320,43 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
       config: LlmTextRequest["model"],
       settings: LlmTextRequest["settings"],
     ) => LanguageModel | undefined = () => undefined,
-  ) {}
+  ) { }
+
+  private prepareObservedModel(
+    request: LlmRequestBase,
+    streamed: boolean,
+  ) {
+    if (request.abortSignal?.aborted) {
+      throw toAbortError(request.abortSignal);
+    }
+    const injectedModel = this.modelFactory(request.model, request.settings);
+    const observed = observeTermination(
+      injectedModel ?? createLanguageModel(request.model, request.settings),
+      request,
+      streamed,
+    );
+    return {
+      injectedModel,
+      observed,
+      baseOptions: {
+        name: request.agent,
+        model: observed.model,
+        ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+        ...(request.instructions ? { instructions: request.instructions } : {}),
+        historyProcessors: historyProcessors(request),
+        modelSettings: toVibesModelSettings(request.settings),
+        maxRetries: 0,
+      },
+      runOptions: request.messageHistory
+        ? { messageHistory: request.messageHistory }
+        : {},
+    };
+  }
+
+  private emitThoughts(messages: ModelMessage[]): void {
+    const thoughts = extractReasoning(messages);
+    if (thoughts) this.hooks.onThoughts?.(thoughts);
+  }
 
   async runText(
     request: LlmTextRequest,
@@ -229,31 +368,14 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
   async runTextForAgent(
     request: LlmTextRequest,
   ): Promise<LlmAgentExecutionResult<string>> {
-    const injectedModel = this.modelFactory(request.model, request.settings);
-    const observed = observeTermination(
-      injectedModel ??
-        createLanguageModel(request.model, request.settings),
-      request,
-      false,
-    );
-    const model = observed.model;
-    const agent = new Agent({
-      name: request.agent,
-      model,
-      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-      ...(request.instructions ? { instructions: request.instructions } : {}),
-      historyProcessors: historyProcessors(request),
-      modelSettings: toVibesModelSettings(request.settings),
-      maxRetries: 0,
-    });
-    const runner = injectedModel ? agent.override({ model }) : agent;
-    const result = await runner.run(request.prompt, {
-      ...(request.messageHistory
-        ? { messageHistory: request.messageHistory }
-        : {}),
-    });
-    const thoughts = extractReasoning(result.newMessages);
-    if (thoughts) this.hooks.onThoughts?.(thoughts);
+    const { injectedModel, observed, baseOptions, runOptions } = this
+      .prepareObservedModel(request, false);
+    const agent = new Agent(baseOptions);
+    const runner = injectedModel
+      ? agent.override({ model: observed.model })
+      : agent;
+    const result = await runner.run(request.prompt, runOptions);
+    this.emitThoughts(result.newMessages);
     return {
       output: result.output,
       messages: result.messages,
@@ -280,57 +402,68 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
     const isObjectSchema = request.schema instanceof z.ZodObject;
     let observed: ReturnType<typeof observeTermination> | undefined;
     try {
-      const injectedModel = this.modelFactory(request.model, request.settings);
-      observed = observeTermination(
-        injectedModel ?? createLanguageModel(
-          request.model,
-          request.settings,
-        ),
-        request,
-        false,
-      );
-      const model = observed.model;
-      const agentOptions = {
-        name: request.agent,
-        model,
-        ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-        ...(request.instructions ? { instructions: request.instructions } : {}),
-        historyProcessors: historyProcessors(request),
-        modelSettings: toVibesModelSettings(request.settings),
-        outputMode: request.outputMode ?? "native",
-        maxRetries: 0,
-      } as const;
-      const runOptions = request.messageHistory
-        ? { messageHistory: request.messageHistory }
-        : {};
-      const objectAgent = new Agent({
-        ...agentOptions,
-        outputSchema: request.schema,
-      });
-      const envelopedAgent = new Agent({
-        ...agentOptions,
-        outputSchema: z.object({ value: request.schema }),
-      });
-      const result = isObjectSchema
-        ? await (injectedModel ? objectAgent.override({ model }) : objectAgent)
-          .run(request.prompt, runOptions)
-        : await (injectedModel
-          ? envelopedAgent.override({ model })
-          : envelopedAgent).run(request.prompt, runOptions);
-      const thoughts = extractReasoning(result.newMessages);
-      if (thoughts) this.hooks.onThoughts?.(thoughts);
-      const output = isObjectSchema
-        ? result.output as T
-        : (result.output as { value: T }).value;
+      const prepared = this.prepareObservedModel(request, false);
+      observed = prepared.observed;
+      const outputMode = request.outputMode ?? "native";
+      let output: T;
+      let messages: ModelMessage[];
+      let newMessages: ModelMessage[];
+      let runId: string;
+      let usage: {
+        inputTokens: number;
+        outputTokens: number;
+        totalTokens: number;
+        requests: number;
+      };
+      let retryCount: number;
+      let toolMetadata: Map<string, Record<string, unknown>>;
+
+      if (isObjectSchema) {
+        const agent = new Agent({
+          ...prepared.baseOptions,
+          outputSchema: request.schema,
+          outputMode,
+        });
+        const runner = prepared.injectedModel
+          ? agent.override({ model: prepared.observed.model })
+          : agent;
+        const result = await runner.run(request.prompt, prepared.runOptions);
+        output = result.output;
+        messages = result.messages;
+        newMessages = result.newMessages;
+        runId = result.runId;
+        usage = result.usage;
+        retryCount = result.retryCount;
+        toolMetadata = result.toolMetadata;
+      } else {
+        const agent = new Agent({
+          ...prepared.baseOptions,
+          outputSchema: z.object({ value: request.schema }),
+          outputMode,
+        });
+        const runner = prepared.injectedModel
+          ? agent.override({ model: prepared.observed.model })
+          : agent;
+        const result = await runner.run(request.prompt, prepared.runOptions);
+        output = (result.output as { value: T }).value;
+        messages = result.messages;
+        newMessages = result.newMessages;
+        runId = result.runId;
+        usage = result.usage;
+        retryCount = result.retryCount;
+        toolMetadata = result.toolMetadata;
+      }
+
+      this.emitThoughts(newMessages);
       return {
         output,
-        messages: result.messages,
+        messages,
         metadata: {
           ...observed.metadata,
-          vibesRunId: result.runId,
-          usage: normalizeUsage(result.usage),
-          validationRetryCount: result.retryCount,
-          toolMetadata: jsonSafeToolMetadata(result.toolMetadata, this.hooks),
+          vibesRunId: runId,
+          usage: normalizeUsage(usage),
+          validationRetryCount: retryCount,
+          toolMetadata: jsonSafeToolMetadata(toolMetadata, this.hooks),
         },
       };
     } catch (error) {
@@ -344,10 +477,10 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
       const rawOutput = NoObjectGeneratedError.isInstance(error)
         ? error.text
         : error && typeof error === "object" &&
-            "rawOutput" in error &&
-            typeof (error as { rawOutput?: unknown }).rawOutput === "string"
-        ? (error as { rawOutput: string }).rawOutput
-        : undefined;
+          "rawOutput" in error &&
+          typeof (error as { rawOutput?: unknown }).rawOutput === "string"
+          ? (error as { rawOutput: string }).rawOutput
+          : observed?.lastText || undefined;
       throw new LlmStructuredOutputError(
         error instanceof Error ? error.message : "Structured model run failed",
         {
@@ -386,34 +519,21 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
     request: LlmTextRequest,
     onToken: (token: string) => void,
   ): Promise<LlmAgentExecutionResult<string>> {
-    const injectedModel = this.modelFactory(request.model, request.settings);
-    const observed = observeTermination(
-      injectedModel ?? createLanguageModel(
-        request.model,
-        request.settings,
-      ),
-      request,
-      true,
-    );
-    const model = observed.model;
-    const agent = new Agent({
-      name: request.agent,
-      model,
-      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-      ...(request.instructions ? { instructions: request.instructions } : {}),
-      historyProcessors: historyProcessors(request),
-      modelSettings: toVibesModelSettings(request.settings),
-      maxRetries: 0,
-    });
-    const runner = injectedModel ? agent.override({ model }) : agent;
-    const stream = runner.stream(request.prompt, {
-      ...(request.messageHistory
-        ? { messageHistory: request.messageHistory }
-        : {}),
-    });
+    const { injectedModel, observed, baseOptions, runOptions } = this
+      .prepareObservedModel(request, true);
+    const agent = new Agent(baseOptions);
+    const runner = injectedModel
+      ? agent.override({ model: observed.model })
+      : agent;
+    const stream = runner.stream(request.prompt, runOptions);
     let completed;
     try {
-      for await (const chunk of stream.textStream) onToken(chunk);
+      for await (const chunk of stream.textStream) {
+        if (request.abortSignal?.aborted) {
+          throw toAbortError(request.abortSignal);
+        }
+        onToken(chunk);
+      }
       completed = await Promise.all([
         stream.output,
         stream.messages,
@@ -424,11 +544,19 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
       // The SDK may replace a provider error with NoOutputGeneratedError.
       // Preserve the original identity/message for the same failure policy
       // used by non-streamed calls (especially authorization failures).
-      throw observed.streamFailure ?? error;
+      if (observed.streamFailure !== undefined) {
+        throw normalizeStreamError(observed.streamFailure);
+      }
+      throw error;
+    }
+    if (observed.streamFailure !== undefined) {
+      throw normalizeStreamError(observed.streamFailure);
+    }
+    if (observed.metadata.finishReason === "error") {
+      throw new Error("Stream ended with provider error finish reason");
     }
     const [output, messages, newMessages, usage] = completed;
-    const thoughts = extractReasoning(newMessages);
-    if (thoughts) this.hooks.onThoughts?.(thoughts);
+    this.emitThoughts(newMessages);
     return {
       output,
       messages,

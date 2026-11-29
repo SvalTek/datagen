@@ -31,9 +31,9 @@ Right now, the project can:
   - `workflow_delegate`: delegated child-workflow execution
   - `lua`: deterministic Lua scripting
 - Support branching and conditional execution with `dependsOn` and `when`
-- Require JSON-only responses for non-constrained stages and parse them
-  automatically
-- Use typed `constrain` schemas and structured generation for constrained stages
+- Return plain text for unconstrained stages unless `constrain` is declared
+- Use typed `constrain` schemas and structured generation (`native`, `tool`, or
+  `prompted`) for constrained stages
 - Compile `constrain` schemas into Zod validation
 - Apply semantic validators such as `contains`, `regex`, and length checks
 - Apply comparison-aware validators such as cross-field inequality and
@@ -42,8 +42,8 @@ Right now, the project can:
   such as reasoning wrappers
 - Detect whether rewritten content actually changed from the original source
   turn without relying on similarity thresholds
-- Retry `iter` items and rewritten transform turns with explicit failure
-  feedback
+- Retry `batch` stages, `iter` items, and rewritten transform turns with
+  explicit failure feedback
 - Stop cleanly with structured errors when parsing, validation, or model calls
   fail
 - Keep original turn content and emit warnings when one conversation-turn
@@ -83,11 +83,12 @@ The current runtime flow is:
 2. Validate its structure
 3. Create prompts for each stage
 4. Call the configured provider/runtime
-5. For unconstrained stages: parse text response as JSON
+5. For unconstrained stages: return text output as-is
 6. For constrained stages: generate structured output and validate against typed
    schema
 7. Feed the result into later stages
-8. Write the final output to `output/<pipeline-name>.jsonl`
+8. Write the final output to `output/<pipeline-name>.jsonl` (or configured
+   `outputDir`)
 
 ## What is already implemented and working
 
@@ -109,15 +110,11 @@ This is not just scaffolding. The repo already contains:
   during conversation rewrites
 - Scoped repetition control so wrapper blocks do not dominate similarity checks
 - Explicit change-detection validators for rewrite tasks
-- Narrow correction-style retries for iter and record_transform stages
+- Narrow correction-style retries for `batch`, `iter`, and `record_transform`
+  stages
 - Vibes-backed Agent subsystem for Ollama and OpenAI-compatible endpoints
 - Bearer auth support for hosted providers such as OpenRouter
-- Local endpoint-oriented example pipelines for Ollama-style usage
-- Example pipelines for:
-  - fintech account risk dataset generation
-  - constrain DSL coverage/smoke (`example-constrain.pipeline.yaml`)
-  - cyber-arcane roleplay dataset generation
-- Example generated outputs in the `output/` folder
+- Local endpoint-oriented and hosted examples under `examples/`
 
 ## Current quality level
 
