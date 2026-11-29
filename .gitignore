@@ -19,3 +19,4 @@ temp/
 .kilo/
 .local/
 .env
+.vscode/task-history.ndjson
