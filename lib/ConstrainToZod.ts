@@ -88,8 +88,8 @@ function nodeToZod(
   const objectSchema = node.additionalProperties === false
     ? z.strictObject(shape)
     : node.additionalProperties === true
-      ? z.looseObject(shape)
-      : z.object(shape);
+    ? z.looseObject(shape)
+    : z.object(shape);
   return applyQualifiers(objectSchema, node);
 }
 
@@ -100,7 +100,8 @@ export function constrainToZodSchema(constrain: unknown): z.ZodType {
       .map((issue) => `${formatPath(issue.path)}: ${issue.message}`)
       .join("; ");
     throw new Error(
-      `Invalid constrain declaration: ${message || "expected typed schema node"
+      `Invalid constrain declaration: ${
+        message || "expected typed schema node"
       }`,
       { cause: parsed.error },
     );

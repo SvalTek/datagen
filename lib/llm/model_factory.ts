@@ -32,7 +32,7 @@ export function normalizeOpenAiEndpoint(endpoint: string): string {
   } catch {
     const stripped = trimmed.replace(/\/chat\/completions$/i, "");
     return /\/v\d+(?:[a-z0-9_-]*)(?:\/openai)?$/i.test(stripped) ||
-      /\/openai$/i.test(stripped)
+        /\/openai$/i.test(stripped)
       ? stripped
       : `${stripped}/v1`;
   }

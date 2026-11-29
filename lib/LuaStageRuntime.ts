@@ -11,6 +11,7 @@ import {
   toErrorMessage,
   validateSerializable,
 } from "../lbindings/internal/values.ts";
+import { toAbortError } from "./RunUtils.ts";
 export type {
   ExecuteLuaStageInput,
   ExecuteLuaStageResult,
@@ -112,6 +113,22 @@ export async function executeLuaStage(
       metrics,
       notes,
       debugEntries,
+    };
+  }
+
+  if (input.abortSignal?.aborted) {
+    return {
+      ok: false,
+      errorKind: "lua_execution_failed",
+      message: "Lua stage execution aborted",
+      cause: toAbortError(input.abortSignal),
+      warnings,
+      infos,
+      metrics,
+      notes,
+      debugEntries,
+      scriptText,
+      resolvedFilePath,
     };
   }
 

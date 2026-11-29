@@ -17,7 +17,8 @@ export function isLuaTruthy(value: unknown): boolean {
 export function validateSerializable(
   value: unknown,
   path = "$",
-  seen = new WeakSet<object>(),
+  ancestors = new WeakSet<object>(),
+  validated = new WeakSet<object>(),
 ): string | null {
   if (value === undefined) return `${path} is undefined`;
   if (typeof value === "function") return `${path} is a function`;
@@ -27,27 +28,39 @@ export function validateSerializable(
     return `${path} is not a finite number`;
   }
   if (value === null) return null;
-  if (Array.isArray(value)) {
-    if (seen.has(value)) return `${path} contains a circular reference`;
-    seen.add(value);
-    for (let index = 0; index < value.length; index++) {
-      const issue = validateSerializable(
-        value[index],
-        `${path}[${index}]`,
-        seen,
-      );
-      if (issue) return issue;
-    }
-    return null;
-  }
   if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    if (seen.has(record)) return `${path} contains a circular reference`;
-    seen.add(record);
-    for (const [key, nested] of Object.entries(record)) {
-      const issue = validateSerializable(nested, `${path}.${key}`, seen);
-      if (issue) return issue;
+    const obj = value as object;
+    if (ancestors.has(obj)) return `${path} contains a circular reference`;
+    if (validated.has(obj)) return null;
+    ancestors.add(obj);
+    try {
+      if (Array.isArray(obj)) {
+        for (let index = 0; index < obj.length; index++) {
+          const issue = validateSerializable(
+            obj[index],
+            `${path}[${index}]`,
+            ancestors,
+            validated,
+          );
+          if (issue) return issue;
+        }
+      } else {
+        for (
+          const [key, nested] of Object.entries(obj as Record<string, unknown>)
+        ) {
+          const issue = validateSerializable(
+            nested,
+            `${path}.${key}`,
+            ancestors,
+            validated,
+          );
+          if (issue) return issue;
+        }
+      }
+    } finally {
+      ancestors.delete(obj);
     }
+    validated.add(obj);
     return null;
   }
   return null;

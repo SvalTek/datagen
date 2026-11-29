@@ -27,6 +27,7 @@ import {
   compileLlmContext,
   prepareStageExamples,
 } from "./llm/context_compiler.ts";
+import { isAbortError, throwIfAborted, toAbortError } from "./RunUtils.ts";
 
 export interface ConversationRewriteWarning {
   kind:
@@ -163,6 +164,7 @@ async function runTurnLuaHook(
   if (!luaConfig) {
     return { ok: true, turn: input.turn as Record<string, unknown>, infos: [] };
   }
+  throwIfAborted(input.abortSignal);
 
   const hookSuffix = input.hookKind === "preprocess"
     ? "turn_preprocess"
@@ -256,6 +258,11 @@ async function runTurnLuaHook(
   }));
 
   if (!run.ok) {
+    if (isAbortError(run.cause) || input.abortSignal?.aborted) {
+      throw isAbortError(run.cause)
+        ? run.cause
+        : toAbortError(input.abortSignal!);
+    }
     return {
       ok: false,
       warning: {
@@ -268,6 +275,7 @@ async function runTurnLuaHook(
       infos: mappedInfos,
     };
   }
+  throwIfAborted(input.abortSignal);
 
   if (
     !run.output || typeof run.output !== "object" || Array.isArray(run.output)
@@ -556,14 +564,10 @@ async function rewriteTurnOnce(
     rawModelOutput = result.output;
     metadata = result.metadata;
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
+    if (isAbortError(error)) {
       throw error;
     }
-    if (input.abortSignal?.aborted) {
-      throw input.abortSignal.reason instanceof Error
-        ? input.abortSignal.reason
-        : new DOMException("Operation aborted", "AbortError");
-    }
+    throwIfAborted(input.abortSignal);
     const truncated = error instanceof LlmTruncatedOutputError;
     if (truncated) metadata = error.metadata;
     const fatalAuthorization = !truncated && isAuthorizationError(error);
@@ -678,11 +682,7 @@ export async function rewriteConversationRecord(
 
   const turns = conversationsValue as unknown[];
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
-    if (input.abortSignal?.aborted) {
-      throw input.abortSignal.reason instanceof Error
-        ? input.abortSignal.reason
-        : new DOMException("Operation aborted", "AbortError");
-    }
+    throwIfAborted(input.abortSignal);
 
     const currentTurn = turns[turnIndex];
     if (
@@ -795,6 +795,7 @@ export async function rewriteConversationRecord(
     let finalWarning: ConversationRewriteWarning | undefined;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      throwIfAborted(input.abortSignal);
       const attemptResult = await rewriteTurnOnce({
         stage,
         stageIndex,
@@ -1028,6 +1029,8 @@ export async function rewriteConversationRecord(
       warnings.push(finalWarning);
     }
   }
+
+  throwIfAborted(input.abortSignal);
 
   return {
     record: transformedRecord,

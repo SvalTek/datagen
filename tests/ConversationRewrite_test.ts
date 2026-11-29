@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   type ChatTransport,
   type ChatTransportPayload,
@@ -241,7 +241,7 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
   assertEquals(
     finalPrompt,
     "<instructions>\nRewrite the assistant turn.\n</instructions>\n\n" +
-      "<target_turn>\nHello there\n</target_turn>",
+    "<target_turn>\nHello there\n</target_turn>",
   );
 });
 
@@ -302,7 +302,7 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
   const targetTurnAt = finalPrompt.indexOf("<target_turn>\n");
   assertEquals(
     contextAt < examplesAt && examplesAt < rulesAt &&
-      rulesAt < stageInstructionsAt && stageInstructionsAt < targetTurnAt,
+    rulesAt < stageInstructionsAt && stageInstructionsAt < targetTurnAt,
     true,
   );
   // The system channel holds the agent role, stage.system and the agent
@@ -314,7 +314,7 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
   );
   assertEquals(
     systemMessage.includes("<context>\n") ||
-      systemMessage.includes("<examples>\n"),
+    systemMessage.includes("<examples>\n"),
     false,
   );
   assertStringIncludes(
@@ -1017,7 +1017,7 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
   );
   assertEquals(
     secondPrompt.indexOf("<previous_attempt>") <
-      secondPrompt.indexOf("<target_turn>"),
+    secondPrompt.indexOf("<target_turn>"),
     true,
   );
   assertEquals(secondPrompt.trimEnd().endsWith("</target_turn>"), true);
@@ -1564,4 +1564,125 @@ return turn
   assertEquals(result.warnings.length, 1);
   assertEquals(result.warnings[0].kind, "validator_mismatch.contains");
   assertEquals(result.warnings[0].validatorName, "needs_tag");
+});
+
+Deno.test("rewriteConversationRecord propagates AbortSignal cancellation inside turnPreprocess and turnPostprocess", async () => {
+  const preprocessController = new AbortController();
+  const preprocessStage: StageInput = {
+    instructions: "Rewrite assistant turns.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPreprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local note = LLM.generate("check"):await()
+local turn = Object.clone(ctx.turn)
+turn.note = note
+return turn
+`,
+      },
+    },
+  };
+
+  const preprocessAbortFactory = () => {
+    const transport: ChatTransport = {
+      endpoint: "mock://abort-preprocess",
+      request() {
+        preprocessController.abort(new Error("aborted in turnPreprocess"));
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    };
+    const executor = new TestLlmExecutor("mock-model", {}, transport);
+    return new ConversationRewriteAgent(executor, {
+      provider: "openai",
+      model: "mock-model",
+      endpoint: "http://mock.local",
+    });
+  };
+
+  await assertRejects(
+    () =>
+      rewriteConversationRecord({
+        record: {
+          conversations: [
+            { from: "human", value: "Hi" },
+            { from: "gpt", value: "Hello there" },
+          ],
+        },
+        stage: preprocessStage,
+        agentFactory: preprocessAbortFactory,
+        abortSignal: preprocessController.signal,
+      }),
+    Error,
+    "aborted",
+  );
+
+  const postprocessController = new AbortController();
+  const postprocessStage: StageInput = {
+    instructions: "Rewrite assistant turns.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPostprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local note = LLM.generate("postprocess"):await()
+local turn = Object.clone(ctx.turn)
+turn.note = note
+return turn
+`,
+      },
+    },
+  };
+
+  let rewriteCalls = 0;
+  const postprocessAbortFactory = () => {
+    const transport: ChatTransport = {
+      endpoint: "mock://abort-postprocess",
+      request() {
+        rewriteCalls++;
+        if (rewriteCalls === 1) {
+          return Promise.resolve({
+            choices: [{ message: { content: "Rewritten answer" } }],
+          });
+        }
+        postprocessController.abort(new Error("aborted in turnPostprocess"));
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    };
+    const executor = new TestLlmExecutor("mock-model", {}, transport);
+    return new ConversationRewriteAgent(executor, {
+      provider: "openai",
+      model: "mock-model",
+      endpoint: "http://mock.local",
+    });
+  };
+
+  await assertRejects(
+    () =>
+      rewriteConversationRecord({
+        record: {
+          conversations: [
+            { from: "human", value: "Hi" },
+            { from: "gpt", value: "Hello there" },
+          ],
+        },
+        stage: postprocessStage,
+        agentFactory: postprocessAbortFactory,
+        abortSignal: postprocessController.signal,
+      }),
+    Error,
+    "aborted",
+  );
 });

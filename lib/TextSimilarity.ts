@@ -277,9 +277,9 @@ export function calculateTextSimilarity(
     Math.max(
       0,
       0.35 * fastSimilarity +
-      0.25 * wordBigramDice +
-      0.20 * charTrigramDice +
-      0.20 * contentRecallSimilarity,
+        0.25 * wordBigramDice +
+        0.20 * charTrigramDice +
+        0.20 * contentRecallSimilarity,
     ),
   );
 

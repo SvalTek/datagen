@@ -107,9 +107,9 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
   const firstPrompt = getUserPrompt(seenPayloads[0]);
   assertEquals(
     firstPrompt.indexOf("<rules>") <
-    firstPrompt.indexOf("<instructions>\nGenerate seed data") &&
-    firstPrompt.indexOf("<instructions>\nGenerate seed data") <
-    firstPrompt.indexOf("Initial Context (JSON):"),
+        firstPrompt.indexOf("<instructions>\nGenerate seed data") &&
+      firstPrompt.indexOf("<instructions>\nGenerate seed data") <
+        firstPrompt.indexOf("Initial Context (JSON):"),
     true,
   );
   assertStringIncludes(
@@ -2201,7 +2201,7 @@ Deno.test("StageExecutionEngine lua mode executes file scripts relative to workf
       stage: "lua_file",
     });
   } finally {
-    await Deno.remove(tempDir, { recursive: true }).catch(() => { });
+    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }
 });
 
@@ -2263,7 +2263,7 @@ Deno.test("StageExecutionEngine lua mode records script and stage input in trace
       inputValue: 9,
     });
   } finally {
-    await Deno.remove(tempDir, { recursive: true }).catch(() => { });
+    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }
 });
 
@@ -3978,4 +3978,68 @@ Deno.test("StageExecutionEngine honors AbortSignal and stops with interrupted er
 
   assertEquals(result.ok, false);
   assertEquals(result.failedStage?.error.kind, "interrupted");
+});
+
+Deno.test("StageExecutionEngine workflow_delegate with onFailure=warn does not downgrade child interruption", async () => {
+  const controller = new AbortController();
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses([], []),
+    runDelegatedWorkflow: async () => {
+      controller.abort(new Error("cancelled mid-child"));
+      return {
+        ok: false,
+        workflowPath: "./child.yaml",
+        resolvedWorkflowPath: "E:/tmp/child.yaml",
+        durationMs: 5,
+        model: "mock-model",
+        provider: "openai",
+        endpoint: "http://mock.local/",
+        finalStageKey: "child_stage",
+        result: {
+          ok: false,
+          traces: [],
+          outputsByStage: {},
+          llmRunsByStage: {},
+          warnings: [],
+          infos: [],
+          stageStatuses: { child_stage: "executed" },
+          dependencyGraph: { child_stage: [] },
+          failedStage: {
+            stageIdentifier: "child_stage",
+            stageIndex: 0,
+            error: {
+              kind: "interrupted",
+              stageIdentifier: "child_stage",
+              stageIndex: 0,
+              message: "Workflow interrupted by user",
+              retryable: false,
+            },
+          },
+        },
+      };
+    },
+  });
+
+  const result = await engine.executeStages(
+    [{
+      id: "sub",
+      mode: "workflow_delegate",
+      instructions: "Run child",
+      delegate: {
+        workflowPath: "./child.yaml",
+        inputFromPath: "initialContext",
+        onFailure: "warn",
+      },
+    }],
+    { value: 1 },
+    undefined,
+    controller.signal,
+  );
+
+  assertEquals(result.ok, false);
+  assertEquals(result.failedStage?.stageIdentifier, "sub");
+  assertEquals(result.failedStage?.error.kind, "interrupted");
+  assertEquals(result.stageStatuses.sub, "executed");
+  assertEquals("sub" in result.outputsByStage, false);
 });

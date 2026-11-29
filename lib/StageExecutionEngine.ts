@@ -56,6 +56,7 @@ import {
   GeneratedHistoryController,
   resolveHistoryTokenBudget,
 } from "./llm/generated_history.ts";
+import { isAbortError } from "./RunUtils.ts";
 
 export type StageExecutionErrorKind =
   | "invalid_iter_input"
@@ -428,10 +429,6 @@ function toValidatorWarning(
       : issue.message,
     validatorName: issue.ruleName?.trim() || undefined,
   };
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
 }
 
 export async function buildStagePrompt(
@@ -1124,7 +1121,11 @@ export class StageExecutionEngine {
       executionError: StageExecutionError,
       delegatedRun?: StageExecutionTrace["delegatedRun"],
     ): StageExecutionResult | undefined => {
-      if (onFailure === "warn") {
+      if (
+        onFailure === "warn" &&
+        executionError.kind !== "interrupted" &&
+        !ctx.abortSignal?.aborted
+      ) {
         this.appendWarnings(ctx.warnings, {
           stageIdentifier: identifier,
           stageIndex: index,
@@ -1342,11 +1343,36 @@ export class StageExecutionEngine {
       childTraces: delegated.result.traces,
     };
 
+    if (
+      (!delegated.ok &&
+        delegated.result.failedStage?.error.kind === "interrupted") ||
+      ctx.abortSignal?.aborted
+    ) {
+      const executionError: StageExecutionError = {
+        ...this.interruptedError(identifier, index),
+        ...(delegated.result.failedStage?.error.message
+          ? { message: delegated.result.failedStage.error.message }
+          : {}),
+      };
+      ctx.traces.push({
+        stageIdentifier: identifier,
+        stageIndex: index,
+        stageStatus: "executed",
+        promptSnapshot: "",
+        inputContextSnapshot: {
+          initialContext: ctx.initialContext,
+          priorStageOutputs: [...ctx.priorStageOutputs],
+        },
+        delegatedRun: delegatedRunMeta,
+        error: executionError,
+        success: false,
+      });
+      return this.buildFailureResult(ctx, identifier, index, executionError);
+    }
+
     if (!delegated.ok) {
       return failOrWarn({
-        kind: delegated.result.failedStage?.error.kind === "interrupted"
-          ? "interrupted"
-          : "delegated_workflow_failed",
+        kind: "delegated_workflow_failed",
         stageIdentifier: identifier,
         stageIndex: index,
         message: delegated.warningMessage ??
@@ -1638,6 +1664,27 @@ export class StageExecutionEngine {
           retryable: false,
           cause: run.cause,
         };
+      ctx.traces.push({
+        stageIdentifier: identifier,
+        stageIndex: index,
+        stageStatus: "executed",
+        promptSnapshot: "",
+        inputContextSnapshot: {
+          initialContext: ctx.initialContext,
+          stageInput,
+          priorStageOutputs: [...ctx.priorStageOutputs],
+        },
+        luaScriptSnapshot: run.scriptText,
+        luaScriptPath: run.resolvedFilePath,
+        ...luaTelemetry,
+        error: executionError,
+        success: false,
+      });
+      return this.buildFailureResult(ctx, identifier, index, executionError);
+    }
+
+    if (ctx.abortSignal?.aborted) {
+      const executionError = this.interruptedError(identifier, index);
       ctx.traces.push({
         stageIdentifier: identifier,
         stageIndex: index,

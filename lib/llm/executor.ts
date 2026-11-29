@@ -155,8 +155,8 @@ function normalizeStreamError(error: unknown): Error {
     const message = typeof record.message === "string"
       ? record.message
       : typeof nested?.message === "string"
-        ? nested.message
-        : JSON.stringify(error);
+      ? nested.message
+      : JSON.stringify(error);
     const wrapped = new Error(message) as Error & {
       statusCode?: unknown;
       code?: unknown;
@@ -320,7 +320,7 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
       config: LlmTextRequest["model"],
       settings: LlmTextRequest["settings"],
     ) => LanguageModel | undefined = () => undefined,
-  ) { }
+  ) {}
 
   private prepareObservedModel(
     request: LlmRequestBase,
@@ -477,10 +477,10 @@ export class VibesLlmExecutor implements LlmExecutor, LlmAgentExecutor {
       const rawOutput = NoObjectGeneratedError.isInstance(error)
         ? error.text
         : error && typeof error === "object" &&
-          "rawOutput" in error &&
-          typeof (error as { rawOutput?: unknown }).rawOutput === "string"
-          ? (error as { rawOutput: string }).rawOutput
-          : observed?.lastText || undefined;
+            "rawOutput" in error &&
+            typeof (error as { rawOutput?: unknown }).rawOutput === "string"
+        ? (error as { rawOutput: string }).rawOutput
+        : observed?.lastText || undefined;
       throw new LlmStructuredOutputError(
         error instanceof Error ? error.message : "Structured model run failed",
         {

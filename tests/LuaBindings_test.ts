@@ -10,6 +10,7 @@ import type { ExecuteLuaStageInput } from "../lbindings/types.ts";
 import { PromptBindings } from "../lbindings/prompt.ts";
 import { LlmBindings } from "../lbindings/llm.ts";
 import { toCompletionSettings } from "../lbindings/internal/llm.ts";
+import { validateSerializable } from "../lbindings/internal/values.ts";
 
 function input(
   code: string,
@@ -354,4 +355,62 @@ Deno.test({
       await Deno.remove(outsideFile).catch(() => {});
     }
   },
+});
+
+Deno.test("Lua serializability allows shared DAG references while rejecting true cycles", async () => {
+  const sharedObj = { role: "assistant", text: "ok" };
+  const sharedArr = [1, 2];
+  assertEquals(
+    validateSerializable({
+      first: sharedObj,
+      second: sharedObj,
+      rows: [sharedArr, sharedArr],
+    }),
+    null,
+  );
+
+  const cyclicObj: Record<string, unknown> = { name: "root" };
+  cyclicObj.self = cyclicObj;
+  assertStringIncludes(
+    validateSerializable(cyclicObj) ?? "",
+    "contains a circular reference",
+  );
+
+  const a: Record<string, unknown> = {};
+  const b: Record<string, unknown> = { a };
+  a.b = b;
+  assertStringIncludes(
+    validateSerializable(a) ?? "",
+    "contains a circular reference",
+  );
+
+  const sharedBad = { value: Number.NaN };
+  assertStringIncludes(
+    validateSerializable({ first: sharedBad, second: sharedBad }) ?? "",
+    "not a finite number",
+  );
+
+  const dagResult = await executeLuaStage(input(`
+    local shared = { label = "reused", items = { 1, 2 } }
+    return {
+      first = shared,
+      second = shared,
+      list = { shared.items, shared.items }
+    }
+  `));
+  assert(dagResult.ok);
+  assertEquals(dagResult.output, {
+    first: { label: "reused", items: [1, 2] },
+    second: { label: "reused", items: [1, 2] },
+    list: [[1, 2], [1, 2]],
+  });
+
+  const cyclicLuaResult = await executeLuaStage(input(`
+    local a = {}
+    local b = { a = a }
+    a.b = b
+    return a
+  `));
+  assert(!cyclicLuaResult.ok);
+  assertEquals(cyclicLuaResult.errorKind, "lua_invalid_output");
 });

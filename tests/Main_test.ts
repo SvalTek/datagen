@@ -4529,3 +4529,181 @@ stages:
     }
   },
 });
+
+Deno.test({
+  name:
+    "executeWorkflowFile does not commit streaming record or advance checkpoint when aborted inside Lua turn hook",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    const abortController = new AbortController();
+    let callIndex = 0;
+    const server = startLocalServer(() => {
+      callIndex++;
+      // Call 1: rewrite record 0; Call 2: turnPostprocess record 0
+      // Call 3: rewrite record 1; Call 4: turnPostprocess record 1 (triggers abort)
+      if (callIndex === 4) {
+        queueMicrotask(() => abortController.abort(new Error("sigint hook")));
+        return new Response("aborted", { status: 500 });
+      }
+      return Response.json({
+        choices: [{ message: { content: `response-${callIndex}` } }],
+      });
+    });
+
+    const workDir = await Deno.makeTempDir({
+      prefix: "datagen-hook-abort-",
+    });
+    const inputPath = `${workDir}/input.jsonl`;
+    const pipelinePath = `${workDir}/stream-hook.pipeline.yaml`;
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        [
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q1" },
+              { from: "gpt", value: "A1" },
+            ],
+          }),
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q2" },
+              { from: "gpt", value: "A2" },
+            ],
+          }),
+        ].join("\n"),
+      );
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: hook-abort-run
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turn
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles: [gpt]
+      turnPostprocess:
+        source: inline
+        code: |
+          local ctx = ...
+          local turn = Object.clone(ctx.turn)
+          turn.checked = LLM.generate("verify"):await()
+          return turn
+`,
+      );
+
+      const run = await executeWorkflowFile({
+        pipelinePath,
+        overrides: { checkpointEvery: 1 },
+        abortSignal: abortController.signal,
+      });
+
+      const report = JSON.parse(
+        await Deno.readTextFile(`${workDir}/hook-abort-run.report.json`),
+      );
+      const checkpoint = JSON.parse(
+        await Deno.readTextFile(`${workDir}/hook-abort-run.checkpoint.json`),
+      );
+      const outputLines = (
+        await Deno.readTextFile(`${workDir}/hook-abort-run.jsonl`)
+      ).trim().split(/\r?\n/);
+
+      assertEquals(run.result.ok, false);
+      assertEquals(run.result.failedStage?.error.kind, "interrupted");
+      assertEquals(report.ok, false);
+      assertEquals(report.processedCount, 1);
+      assertEquals(checkpoint.nextRecordOffset, 1);
+      assertEquals(outputLines.length, 1);
+      assertStringIncludes(outputLines[0], "response-1");
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeWorkflowFile fails parent instead of warning when delegated child is aborted",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    const abortController = new AbortController();
+    const server = startLocalServer(() => {
+      abortController.abort(new Error("child aborted"));
+      return Response.json({
+        choices: [{ message: { content: "child response" } }],
+      });
+    });
+
+    const workDir = await Deno.makeTempDir({
+      prefix: "datagen-delegate-abort-",
+    });
+    const childPath = `${workDir}/child.pipeline.yaml`;
+    const parentPath = `${workDir}/parent.pipeline.yaml`;
+
+    try {
+      await Deno.writeTextFile(
+        childPath,
+        `
+name: child-abort
+model: yaml-model
+endpoint: ${server.baseUrl}
+stages:
+  - id: step1
+    instructions: Say hello
+`,
+      );
+      await Deno.writeTextFile(
+        parentPath,
+        `
+name: parent-abort
+model: yaml-model
+endpoint: ${server.baseUrl}
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: seed
+    mode: lua
+    instructions: Emit seed context
+    lua:
+      source: inline
+      code: 'return { ok = true }'
+  - id: call_child
+    mode: workflow_delegate
+    dependsOn: [seed]
+    instructions: Call child with warn onFailure
+    delegate:
+      workflowPath: ./child.pipeline.yaml
+      inputFromPath: outputsByStage.seed
+      onFailure: warn
+`,
+      );
+
+      const run = await executeWorkflowFile({
+        pipelinePath: parentPath,
+        overrides: {},
+        abortSignal: abortController.signal,
+      });
+
+      assertEquals(run.result.ok, false);
+      assertEquals(run.result.failedStage?.stageIdentifier, "call_child");
+      assertEquals(run.result.failedStage?.error.kind, "interrupted");
+      assertEquals("call_child" in run.result.outputsByStage, false);
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
