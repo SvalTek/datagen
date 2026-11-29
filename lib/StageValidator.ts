@@ -110,6 +110,7 @@ function resolveRuleTarget(
 function resolveComparisonPathTarget(
   value: unknown,
   otherPath: string,
+  rule: ValidationRuleInput,
   options: ValidationOptions,
 ): { applicable: boolean; target?: unknown; issues: ValidationIssue[] } {
   try {
@@ -129,7 +130,8 @@ function resolveComparisonPathTarget(
         kind: "path_missing",
         path: otherPath,
         message: error instanceof Error ? error.message : String(error),
-        ruleName: undefined,
+        hint: rule.hint,
+        ruleName: rule.name,
       }],
     };
   }
@@ -137,9 +139,12 @@ function resolveComparisonPathTarget(
 
 function resolveReferenceTarget(
   ref: string,
+  rule: ValidationRuleInput,
   options: ValidationOptions,
 ): { applicable: boolean; target?: unknown; issues: ValidationIssue[] } {
-  const [rootRef, ...pathParts] = ref.split(".").map((segment) => segment.trim()).filter(
+  const [rootRef, ...pathParts] = ref.split(".").map((segment) =>
+    segment.trim()
+  ).filter(
     Boolean,
   );
 
@@ -153,14 +158,14 @@ function resolveReferenceTarget(
       issues: [{
         kind: "ref_missing",
         message: "Validator reference must not be empty",
-        hint: undefined,
-        ruleName: undefined,
+        hint: rule.hint,
+        ruleName: rule.name,
       }],
     };
   }
 
   const refs = options.refs ?? {};
-  if (!(rootRef in refs) || refs[rootRef] === undefined) {
+  if (!Object.hasOwn(refs, rootRef) || refs[rootRef] === undefined) {
     if (options.skipInapplicablePaths) {
       return { applicable: false, issues: [] };
     }
@@ -170,9 +175,10 @@ function resolveReferenceTarget(
       issues: [{
         kind: "ref_missing",
         path: ref,
-        message: `Reference '${rootRef}' is not available in this validation context`,
-        hint: undefined,
-        ruleName: undefined,
+        message:
+          `Reference '${rootRef}' is not available in this validation context`,
+        hint: rule.hint,
+        ruleName: rule.name,
       }],
     };
   }
@@ -204,8 +210,8 @@ function resolveReferenceTarget(
         kind: "path_missing",
         path: ref,
         message: error instanceof Error ? error.message : String(error),
-        hint: undefined,
-        ruleName: undefined,
+        hint: rule.hint,
+        ruleName: rule.name,
       }],
     };
   }
@@ -214,7 +220,6 @@ function resolveReferenceTarget(
 function evaluateWhen(
   value: unknown,
   rule: ValidationRuleInput,
-  options: ValidationOptions,
 ): { applicable: boolean; issues: ValidationIssue[] } {
   if (!rule.when) return { applicable: true, issues: [] };
 
@@ -224,20 +229,8 @@ function evaluateWhen(
   if (whenPath) {
     try {
       target = getValueAtPath(value, whenPath);
-    } catch (error) {
-      if (options.skipInapplicablePaths) {
-        return { applicable: false, issues: [] };
-      }
-      return {
-        applicable: true,
-        issues: [{
-          kind: "path_missing",
-          path: whenPath,
-          message: error instanceof Error ? error.message : String(error),
-          hint: rule.hint,
-          ruleName: rule.name,
-        }],
-      };
+    } catch {
+      return { applicable: false, issues: [] };
     }
   }
 
@@ -252,7 +245,10 @@ function evaluateWhen(
   return { applicable: true, issues: [] };
 }
 
-function invalidType(rule: ValidationRuleInput, expected: string): ValidationIssue {
+function invalidType(
+  rule: ValidationRuleInput,
+  expected: string,
+): ValidationIssue {
   return issueFromRule(
     rule,
     "invalid_target_type",
@@ -273,6 +269,10 @@ function invalidComparisonType(
     "invalid_target_type",
     `Validator '${rule.kind}' requires ${comparisonDescriptor}`,
   );
+}
+
+function normalizeRegexTarget(value: string): string {
+  return value.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
 }
 
 function issueFromSimilarityRule(
@@ -303,6 +303,7 @@ function issueFromSimilarityRule(
 function applyRuleScope(
   rule: ValidationRuleInput,
   value: string,
+  scopePath = rule.path,
 ): { ok: true; value: string } | { ok: false; issues: ValidationIssue[] } {
   if (!("scope" in rule) || !rule.scope) {
     return { ok: true, value };
@@ -317,7 +318,7 @@ function applyRuleScope(
     ok: false,
     issues: [{
       kind: scoped.kind,
-      path: rule.path,
+      path: scopePath,
       message: scoped.message,
       hint: rule.hint,
       ruleName: rule.name,
@@ -330,7 +331,7 @@ function evaluateRule(
   rule: ValidationRuleInput,
   options: ValidationOptions,
 ): ValidationIssue[] {
-  const whenResult = evaluateWhen(value, rule, options);
+  const whenResult = evaluateWhen(value, rule);
   if (whenResult.issues.length > 0) return whenResult.issues;
   if (!whenResult.applicable) return [];
 
@@ -342,17 +343,19 @@ function evaluateRule(
 
   switch (rule.kind) {
     case "contains":
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
-      return target.includes(rule.value)
-        ? []
-        : [issueFromRule(
-          rule,
-          "contains",
-          `Value does not contain required substring '${rule.value}'`,
-        )];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
+      return target.includes(rule.value) ? [] : [issueFromRule(
+        rule,
+        "contains",
+        `Value does not contain required substring '${rule.value}'`,
+      )];
 
     case "not_contains":
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
       return target.includes(rule.value)
         ? [issueFromRule(
           rule,
@@ -362,7 +365,10 @@ function evaluateRule(
         : [];
 
     case "regex": {
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
+      const regexTarget = normalizeRegexTarget(target);
       let pattern: RegExp;
       try {
         pattern = new RegExp(rule.pattern, rule.flags);
@@ -373,17 +379,18 @@ function evaluateRule(
           error instanceof Error ? error.message : String(error),
         )];
       }
-      return pattern.test(target)
-        ? []
-        : [issueFromRule(
-          rule,
-          "regex",
-          `Value does not match regex '${rule.pattern}'`,
-        )];
+      return pattern.test(regexTarget) ? [] : [issueFromRule(
+        rule,
+        "regex",
+        `Value does not match regex '${rule.pattern}'`,
+      )];
     }
 
     case "not_regex": {
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
+      const regexTarget = normalizeRegexTarget(target);
       let pattern: RegExp;
       try {
         pattern = new RegExp(rule.pattern, rule.flags);
@@ -394,7 +401,7 @@ function evaluateRule(
           error instanceof Error ? error.message : String(error),
         )];
       }
-      return pattern.test(target)
+      return pattern.test(regexTarget)
         ? [issueFromRule(
           rule,
           "not_regex",
@@ -404,130 +411,164 @@ function evaluateRule(
     }
 
     case "min_length":
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
-      return target.length >= rule.value
-        ? []
-        : [issueFromRule(
-          rule,
-          "min_length",
-          `Value length ${target.length} is less than minimum ${rule.value}`,
-        )];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
+      return target.length >= rule.value ? [] : [issueFromRule(
+        rule,
+        "min_length",
+        `Value length ${target.length} is less than minimum ${rule.value}`,
+      )];
 
     case "max_length":
-      if (typeof target !== "string") return [invalidType(rule, "a string target")];
-      return target.length <= rule.value
-        ? []
-        : [issueFromRule(
-          rule,
-          "max_length",
-          `Value length ${target.length} exceeds maximum ${rule.value}`,
-        )];
+      if (typeof target !== "string") {
+        return [invalidType(rule, "a string target")];
+      }
+      return target.length <= rule.value ? [] : [issueFromRule(
+        rule,
+        "max_length",
+        `Value length ${target.length} exceeds maximum ${rule.value}`,
+      )];
 
     case "equals":
-      return target === rule.value
-        ? []
-        : [issueFromRule(rule, "equals", "Value is not equal to expected value")];
+      return target === rule.value ? [] : [
+        issueFromRule(rule, "equals", "Value is not equal to expected value"),
+      ];
 
     case "not_equals":
-      return target !== rule.value
-        ? []
-        : [issueFromRule(rule, "not_equals", "Value must not equal forbidden value")];
+      return target !== rule.value ? [] : [
+        issueFromRule(
+          rule,
+          "not_equals",
+          "Value must not equal forbidden value",
+        ),
+      ];
 
     case "must_change_from_path": {
       const otherTargetResult = resolveComparisonPathTarget(
         value,
         rule.otherPath,
+        rule,
         options,
       );
       if (otherTargetResult.issues.length > 0) return otherTargetResult.issues;
       if (!otherTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof otherTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" ||
+        typeof otherTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "path")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, otherTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        otherTargetResult.target,
+        rule.otherPath,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
-      const normalizedTarget = normalizeComparableText(scopedTargetResult.value);
+      const normalizedTarget = normalizeComparableText(
+        scopedTargetResult.value,
+      );
       const normalizedOther = normalizeComparableText(scopedOtherResult.value);
-      return normalizedTarget !== normalizedOther
-        ? []
-        : [issueFromRule(
-          rule,
-          "must_change_from_path",
-          `Value must differ from value at path '${rule.otherPath}' after scoped comparison`,
-        )];
+      return normalizedTarget !== normalizedOther ? [] : [issueFromRule(
+        rule,
+        "must_change_from_path",
+        `Value must differ from value at path '${rule.otherPath}' after scoped comparison`,
+      )];
     }
 
     case "must_change_from_ref": {
-      const refTargetResult = resolveReferenceTarget(rule.ref, options);
+      const refTargetResult = resolveReferenceTarget(rule.ref, rule, options);
       if (refTargetResult.issues.length > 0) return refTargetResult.issues;
       if (!refTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof refTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" || typeof refTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "ref")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, refTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        refTargetResult.target,
+        rule.ref,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
-      const normalizedTarget = normalizeComparableText(scopedTargetResult.value);
+      const normalizedTarget = normalizeComparableText(
+        scopedTargetResult.value,
+      );
       const normalizedOther = normalizeComparableText(scopedOtherResult.value);
-      return normalizedTarget !== normalizedOther
-        ? []
-        : [issueFromRule(
-          rule,
-          "must_change_from_ref",
-          `Value must differ from ref '${rule.ref}' after scoped comparison`,
-        )];
+      return normalizedTarget !== normalizedOther ? [] : [issueFromRule(
+        rule,
+        "must_change_from_ref",
+        `Value must differ from ref '${rule.ref}' after scoped comparison`,
+      )];
     }
 
     case "not_equal_to_path": {
       const otherTargetResult = resolveComparisonPathTarget(
         value,
         rule.otherPath,
+        rule,
         options,
       );
       if (otherTargetResult.issues.length > 0) return otherTargetResult.issues;
       if (!otherTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof otherTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" ||
+        typeof otherTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "path")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, otherTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        otherTargetResult.target,
+        rule.otherPath,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
-      const normalizedTarget = normalizeComparableText(scopedTargetResult.value);
+      const normalizedTarget = normalizeComparableText(
+        scopedTargetResult.value,
+      );
       const normalizedOther = normalizeComparableText(scopedOtherResult.value);
-      return normalizedTarget !== normalizedOther
-        ? []
-        : [issueFromRule(
-          rule,
-          "not_equal_to_path",
-          `Value must not equal value at path '${rule.otherPath}' after scoped comparison`,
-        )];
+      return normalizedTarget !== normalizedOther ? [] : [issueFromRule(
+        rule,
+        "not_equal_to_path",
+        `Value must not equal value at path '${rule.otherPath}' after scoped comparison`,
+      )];
     }
 
     case "max_similarity_to_path": {
       const otherTargetResult = resolveComparisonPathTarget(
         value,
         rule.otherPath,
+        rule,
         options,
       );
       if (otherTargetResult.issues.length > 0) return otherTargetResult.issues;
       if (!otherTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof otherTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" ||
+        typeof otherTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "path")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, otherTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        otherTargetResult.target,
+        rule.otherPath,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
       const similarity = calculateTextSimilarity(
@@ -540,7 +581,9 @@ function evaluateRule(
         : [issueFromSimilarityRule(
           rule,
           "max_similarity_to_path",
-          `Similarity ${similarity.similarity.toFixed(3)} exceeds maximum ${rule.threshold} when compared to path '${rule.otherPath}'`,
+          `Similarity ${
+            similarity.similarity.toFixed(3)
+          } exceeds maximum ${rule.threshold} when compared to path '${rule.otherPath}'`,
           similarity.similarity,
           rule.threshold,
         )];
@@ -550,17 +593,25 @@ function evaluateRule(
       const otherTargetResult = resolveComparisonPathTarget(
         value,
         rule.otherPath,
+        rule,
         options,
       );
       if (otherTargetResult.issues.length > 0) return otherTargetResult.issues;
       if (!otherTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof otherTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" ||
+        typeof otherTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "path")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, otherTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        otherTargetResult.target,
+        rule.otherPath,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
       const similarity = calculateTextSimilarity(
@@ -573,47 +624,61 @@ function evaluateRule(
         : [issueFromSimilarityRule(
           rule,
           "min_similarity_to_path",
-          `Similarity ${similarity.similarity.toFixed(3)} is below minimum ${rule.threshold} when compared to path '${rule.otherPath}'`,
+          `Similarity ${
+            similarity.similarity.toFixed(3)
+          } is below minimum ${rule.threshold} when compared to path '${rule.otherPath}'`,
           similarity.similarity,
           rule.threshold,
         )];
     }
 
     case "not_equal_to_ref": {
-      const refTargetResult = resolveReferenceTarget(rule.ref, options);
+      const refTargetResult = resolveReferenceTarget(rule.ref, rule, options);
       if (refTargetResult.issues.length > 0) return refTargetResult.issues;
       if (!refTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof refTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" || typeof refTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "ref")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, refTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        refTargetResult.target,
+        rule.ref,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
-      const normalizedTarget = normalizeComparableText(scopedTargetResult.value);
+      const normalizedTarget = normalizeComparableText(
+        scopedTargetResult.value,
+      );
       const normalizedOther = normalizeComparableText(scopedOtherResult.value);
-      return normalizedTarget !== normalizedOther
-        ? []
-        : [issueFromRule(
-          rule,
-          "not_equal_to_ref",
-          `Value must not equal ref '${rule.ref}' after scoped comparison`,
-        )];
+      return normalizedTarget !== normalizedOther ? [] : [issueFromRule(
+        rule,
+        "not_equal_to_ref",
+        `Value must not equal ref '${rule.ref}' after scoped comparison`,
+      )];
     }
 
     case "max_similarity_to_ref": {
-      const refTargetResult = resolveReferenceTarget(rule.ref, options);
+      const refTargetResult = resolveReferenceTarget(rule.ref, rule, options);
       if (refTargetResult.issues.length > 0) return refTargetResult.issues;
       if (!refTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof refTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" || typeof refTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "ref")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, refTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        refTargetResult.target,
+        rule.ref,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
       const similarity = calculateTextSimilarity(
@@ -626,23 +691,31 @@ function evaluateRule(
         : [issueFromSimilarityRule(
           rule,
           "max_similarity_to_ref",
-          `Similarity ${similarity.similarity.toFixed(3)} exceeds maximum ${rule.threshold} when compared to ref '${rule.ref}'`,
+          `Similarity ${
+            similarity.similarity.toFixed(3)
+          } exceeds maximum ${rule.threshold} when compared to ref '${rule.ref}'`,
           similarity.similarity,
           rule.threshold,
         )];
     }
 
     case "min_similarity_to_ref": {
-      const refTargetResult = resolveReferenceTarget(rule.ref, options);
+      const refTargetResult = resolveReferenceTarget(rule.ref, rule, options);
       if (refTargetResult.issues.length > 0) return refTargetResult.issues;
       if (!refTargetResult.applicable) return [];
-      if (typeof target !== "string" || typeof refTargetResult.target !== "string") {
+      if (
+        typeof target !== "string" || typeof refTargetResult.target !== "string"
+      ) {
         return [invalidComparisonType(rule, "ref")];
       }
 
-      const scopedTargetResult = applyRuleScope(rule, target);
+      const scopedTargetResult = applyRuleScope(rule, target, rule.path);
       if (!scopedTargetResult.ok) return scopedTargetResult.issues;
-      const scopedOtherResult = applyRuleScope(rule, refTargetResult.target);
+      const scopedOtherResult = applyRuleScope(
+        rule,
+        refTargetResult.target,
+        rule.ref,
+      );
       if (!scopedOtherResult.ok) return scopedOtherResult.issues;
 
       const similarity = calculateTextSimilarity(
@@ -655,7 +728,9 @@ function evaluateRule(
         : [issueFromSimilarityRule(
           rule,
           "min_similarity_to_ref",
-          `Similarity ${similarity.similarity.toFixed(3)} is below minimum ${rule.threshold} when compared to ref '${rule.ref}'`,
+          `Similarity ${
+            similarity.similarity.toFixed(3)
+          } is below minimum ${rule.threshold} when compared to ref '${rule.ref}'`,
           similarity.similarity,
           rule.threshold,
         )];
@@ -663,23 +738,19 @@ function evaluateRule(
 
     case "array_min_length":
       if (!Array.isArray(target)) return [invalidType(rule, "an array target")];
-      return target.length >= rule.value
-        ? []
-        : [issueFromRule(
-          rule,
-          "array_min_length",
-          `Array length ${target.length} is less than minimum ${rule.value}`,
-        )];
+      return target.length >= rule.value ? [] : [issueFromRule(
+        rule,
+        "array_min_length",
+        `Array length ${target.length} is less than minimum ${rule.value}`,
+      )];
 
     case "array_max_length":
       if (!Array.isArray(target)) return [invalidType(rule, "an array target")];
-      return target.length <= rule.value
-        ? []
-        : [issueFromRule(
-          rule,
-          "array_max_length",
-          `Array length ${target.length} exceeds maximum ${rule.value}`,
-        )];
+      return target.length <= rule.value ? [] : [issueFromRule(
+        rule,
+        "array_max_length",
+        `Array length ${target.length} exceeds maximum ${rule.value}`,
+      )];
   }
 }
 

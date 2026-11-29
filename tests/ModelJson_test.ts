@@ -1,7 +1,4 @@
-import {
-  assertEquals,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertThrows } from "@std/assert";
 import { extractJsonCandidate, parseModelJson } from "../lib/ModelJson.ts";
 
 Deno.test("extractJsonCandidate unwraps embedded fenced json", () => {
@@ -54,7 +51,7 @@ function greet(name) {
 
   assertEquals(parseModelJson(raw), {
     content:
-      "<think>Plan the explanation.</think>\nSure, here's an example:\n\n```\nfunction greet(name) {\n  console.log(\"Hello, \" + name);\n}\n```",
+      '<think>Plan the explanation.</think>\nSure, here\'s an example:\n\n```\nfunction greet(name) {\n  console.log("Hello, " + name);\n}\n```',
   });
 });
 
@@ -74,4 +71,23 @@ Line two."
 
 Deno.test("parseModelJson still throws on genuinely invalid json", () => {
   assertThrows(() => parseModelJson('{"content": }'));
+});
+
+Deno.test("parseModelJson handles multiline non-simple objects, inner fences, leading prose brackets, and escaped quotes in concat", () => {
+  assertEquals(
+    parseModelJson('{\n  "id": 42,\n  "content": "line 1\nline 2"\n}'),
+    { id: 42, content: "line 1\nline 2" },
+  );
+  assertEquals(
+    parseModelJson('```json\n{"code": "```py\\nx=1\\n```"}\n```'),
+    { code: "```py\nx=1\n```" },
+  );
+  assertEquals(
+    parseModelJson('[Note] Here is the JSON: {"ok": true}'),
+    { ok: true },
+  );
+  assertEquals(
+    parseModelJson('Note: "it\\\'s" + " ignored"\n{"valid": true}'),
+    { valid: true },
+  );
 });

@@ -49,9 +49,10 @@ export function applyValidationScope(
       return pattern;
     }
 
-    const matches = [...scopedValue.matchAll(pattern)].map((match) => match[0]).filter(
-      Boolean,
-    );
+    const matches = [...scopedValue.matchAll(pattern)].map((match) => match[0])
+      .filter(
+        Boolean,
+      );
     if (matches.length === 0) {
       return {
         ok: false,
@@ -77,7 +78,8 @@ export function applyValidationScope(
     return {
       ok: false,
       kind: "scope_empty",
-      message: "Scoped comparison content is empty after applying scope patterns",
+      message:
+        "Scoped comparison content is empty after applying scope patterns",
     };
   }
 

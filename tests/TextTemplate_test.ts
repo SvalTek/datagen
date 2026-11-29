@@ -1,8 +1,4 @@
-import {
-  assertEquals,
-  assertRejects,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { TextTemplate } from "../lib/TextTemplate.ts";
 
 Deno.test("TextTemplate renders basic named placeholders", async () => {
@@ -116,4 +112,13 @@ Deno.test("TextTemplate propagates errors from value functions", async () => {
     Error,
     "boom",
   );
+});
+
+Deno.test("TextTemplate performs single-pass substitution without cross-argument injection or $& mangling", async () => {
+  const t = new TextTemplate("{a} {b} ${...} $1");
+  const out = await t(
+    { a: "{b} $1", b: "VALUE" },
+    "$$ $&",
+  );
+  assertEquals(out, "{b} $1 VALUE $$ $& $$ $&");
 });

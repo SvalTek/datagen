@@ -1,8 +1,4 @@
-import {
-  assertEquals,
-  assertRejects,
-  assertThrows,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   PipelineDocumentSchema,
   StageSchema,
@@ -20,7 +16,7 @@ Deno.test("StageSchema accepts required instructions with optional fields", () =
     system: "You are precise",
     mode: "iter",
     rules: { include: ["valid JSON"], exclude: ["hallucinations"] },
-    history: "Prior context",
+    context: "Prior context",
     examples: [{ input: "A", output: "B" }],
     reasoning: true,
     constrain: {
@@ -50,6 +46,128 @@ Deno.test("StageSchema rejects missing instructions", () => {
 Deno.test("StageSchema parses minimal direct stage contract", () => {
   const out = StageSchema.parse({ instructions: "Generate records" });
   assertEquals(out.instructions, "Generate records");
+});
+
+Deno.test("StageSchema accepts prompt compilation and generated history fields", () => {
+  const out = StageSchema.parse({
+    instructions: "Generate records",
+    mode: "iter",
+    context: "Authored guidance",
+    history: [
+      { role: "system", content: "Synthetic setup" },
+      { role: "user", content: "Synthetic request" },
+      { role: "assistant", content: "Synthetic response" },
+    ],
+    promptTemplates: {
+      system: "{{ agentSystem }}",
+      instructions: "{{ stageSystem }}",
+      user: "{{ stageInstructions }}\n{{ inputText }}",
+    },
+    includeHistory: true,
+    maxHistoryTokens: 2048,
+  });
+
+  assertEquals(out.context, "Authored guidance");
+  assertEquals(out.history?.length, 3);
+  assertEquals(out.includeHistory, true);
+  assertEquals(out.maxHistoryTokens, 2048);
+});
+
+Deno.test("StageSchema rejects legacy string history", () => {
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Generate records",
+        history: "Flatten this into the prompt",
+      }),
+    Error,
+  );
+});
+
+Deno.test("StageSchema requires generated history settings to be coherent", () => {
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Generate records",
+        maxHistoryTokens: 2048,
+      }),
+    Error,
+  );
+  const unresolvedParallelism = StageSchema.parse({
+    instructions: "Generate records",
+    mode: "iter",
+    includeHistory: true,
+    parallelism: 2,
+  });
+  assertEquals(unresolvedParallelism.parallelism, 2);
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Rewrite records",
+        mode: "record_transform",
+        includeHistory: true,
+        transform: {
+          kind: "conversation_rewrite",
+          conversationsPath: "conversations",
+          roleField: "from",
+          contentField: "value",
+          targetRoles: ["gpt"],
+        },
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Rewrite records",
+        mode: "record_transform",
+        history: [{ role: "system", content: "Synthetic context" }],
+        transform: {
+          kind: "conversation_rewrite",
+          conversationsPath: "conversations",
+          roleField: "from",
+          contentField: "value",
+          targetRoles: ["gpt"],
+        },
+      }),
+    Error,
+  );
+});
+
+Deno.test("StageSchema rejects includeHistory on batch stages", () => {
+  // A batch stage makes a single model call, so there is no prior turn to
+  // accumulate. Silently accepting the flag would promise cross-call memory
+  // the engine never provides.
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Generate records",
+        mode: "batch",
+        includeHistory: true,
+      }),
+    Error,
+    "includeHistory is not supported for batch stages",
+  );
+  // An omitted mode means batch, so it is rejected there as well.
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        instructions: "Generate records",
+        includeHistory: true,
+      }),
+    Error,
+    "includeHistory is not supported for batch stages",
+  );
+  // Lua stages make many calls, so they stay valid.
+  assertEquals(
+    StageSchema.parse({
+      instructions: "Drive the dataset",
+      mode: "lua",
+      includeHistory: true,
+      lua: { source: "inline", code: "return {}" },
+    }).includeHistory,
+    true,
+  );
 });
 
 Deno.test("StageSchema rejects unknown keys under strict policy", () => {
@@ -335,6 +453,132 @@ Deno.test("StageSchema accepts workflow_delegate config and enforces delegate co
   );
 });
 
+Deno.test("StageSchema accepts lua config and enforces lua constraints", () => {
+  const inlineLua = StageSchema.parse({
+    id: "lua_inline",
+    instructions: "Compute output",
+    mode: "lua",
+    lua: {
+      source: "inline",
+      code: "local ctx = ...; return { ok = true, input = ctx.stageInput }",
+      runtime: {
+        functionTimeoutMs: 750,
+      },
+    },
+  });
+  assertEquals(inlineLua.mode, "lua");
+  assertEquals(inlineLua.lua?.source, "inline");
+  assertEquals(inlineLua.lua?.runtime?.functionTimeoutMs, 750);
+
+  const fileLua = StageSchema.parse({
+    id: "lua_file",
+    instructions: "Compute output",
+    mode: "lua",
+    lua: {
+      source: "file",
+      filePath: "./scripts/compute.lua",
+    },
+  });
+  assertEquals(fileLua.lua?.source, "file");
+  assertEquals(fileLua.lua?.filePath, "./scripts/compute.lua");
+
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        id: "lua_missing_block",
+        instructions: "Missing block",
+        mode: "lua",
+      }),
+    Error,
+    "lua stages require a lua block",
+  );
+
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        id: "lua_wrong_mode",
+        instructions: "Wrong mode",
+        mode: "batch",
+        lua: {
+          source: "inline",
+          code: "return {}",
+        },
+      }),
+    Error,
+    "lua is only supported",
+  );
+
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        id: "lua_inline_bad",
+        instructions: "Invalid inline",
+        mode: "lua",
+        lua: {
+          source: "inline",
+          filePath: "./bad.lua",
+        },
+      }),
+    Error,
+    "lua.code is required",
+  );
+
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        id: "lua_file_bad",
+        instructions: "Invalid file",
+        mode: "lua",
+        lua: {
+          source: "file",
+          code: "return {}",
+        },
+      }),
+    Error,
+    "lua.filePath is required",
+  );
+
+  assertThrows(
+    () =>
+      StageSchema.parse({
+        id: "lua_runtime_bad",
+        instructions: "Invalid runtime",
+        mode: "lua",
+        lua: {
+          source: "inline",
+          code: "return {}",
+          runtime: {
+            functionTimeoutMs: -1,
+          },
+        },
+      }),
+    Error,
+  );
+});
+
+Deno.test("PipelineDocumentSchema accepts workflow-level luaRuntime defaults", () => {
+  const parsed = PipelineDocumentSchema.parse({
+    model: "mock-model",
+    luaRuntime: {
+      functionTimeoutMs: 1500,
+      injectObjects: true,
+      enableProxy: true,
+      traceAllocations: false,
+    },
+    stages: [{
+      id: "lua_stage",
+      mode: "lua",
+      instructions: "Run lua",
+      lua: {
+        source: "inline",
+        code: "return { ok = true }",
+      },
+    }],
+  });
+
+  assertEquals(parsed.luaRuntime?.functionTimeoutMs, 1500);
+});
+
 Deno.test("PipelineDocumentSchema validates dependency keys and input readMode", () => {
   const out = PipelineDocumentSchema.parse({
     input: {
@@ -362,6 +606,42 @@ Deno.test("PipelineDocumentSchema validates dependency keys and input readMode",
     Error,
     "Unknown stage dependency",
   );
+
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        stages: [{
+          id: "lua_stage",
+          mode: "lua",
+          instructions: "Run lua",
+          input: { source: "pipeline_input" },
+          lua: {
+            source: "inline",
+            code: "return {}",
+          },
+        }],
+      }),
+    Error,
+    "lua stages using pipeline_input require pipeline.input to be configured",
+  );
+
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        stages: [{
+          id: "lua_stage",
+          mode: "lua",
+          instructions: "Run lua",
+          input: { source: "previous_stage" },
+          lua: {
+            source: "inline",
+            code: "return {}",
+          },
+        }],
+      }),
+    Error,
+    "first lua stage cannot use previous_stage without a dependency",
+  );
 });
 
 Deno.test("parsePipelineYaml parses and validates valid YAML", () => {
@@ -372,12 +652,17 @@ description: simple pipeline
 model: llama3.2:latest
 endpoint: http://localhost:11434/
 reasoningMode: think
+reasoningEffort: high
 apiKeyEnv: OPENROUTER_API_KEY
 httpReferer: https://example.com/datagen
 xTitle: Datagen
 maxTokens: 2048
 temperature: 1.25
-outputDir: ./output
+numCtx: 12288
+topP: 0.92
+topK: 50
+minP: 0.08
+outputDir: ./tests/outputs
 stages:
   - name: seed
     instructions: generate seed records
@@ -399,12 +684,17 @@ stages:
   assertEquals(pipeline.model, "llama3.2:latest");
   assertEquals(pipeline.endpoint, "http://localhost:11434/");
   assertEquals(pipeline.reasoningMode, "think");
+  assertEquals(pipeline.reasoningEffort, "high");
   assertEquals(pipeline.apiKeyEnv, "OPENROUTER_API_KEY");
   assertEquals(pipeline.httpReferer, "https://example.com/datagen");
   assertEquals(pipeline.xTitle, "Datagen");
   assertEquals(pipeline.maxTokens, 2048);
   assertEquals(pipeline.temperature, 1.25);
-  assertEquals(pipeline.outputDir, "./output");
+  assertEquals(pipeline.numCtx, 12288);
+  assertEquals(pipeline.topP, 0.92);
+  assertEquals(pipeline.topK, 50);
+  assertEquals(pipeline.minP, 0.08);
+  assertEquals(pipeline.outputDir, "./tests/outputs");
   assertEquals(pipeline.stages[1].reasoning, true);
   assertEquals(pipeline.stages.length, 2);
   assertEquals(pipeline.stages[1].constrain?.type, "object");
@@ -438,6 +728,57 @@ Deno.test("PipelineDocumentSchema rejects invalid reasoningMode values", () => {
     () =>
       PipelineDocumentSchema.parse({
         reasoningMode: "auto",
+        stages: [{ instructions: "seed" }],
+      }),
+    Error,
+  );
+});
+
+Deno.test("PipelineDocumentSchema accepts supported structuredOutputMode values and omits by default", () => {
+  const native = PipelineDocumentSchema.parse({
+    structuredOutputMode: "native",
+    stages: [{ instructions: "seed" }],
+  });
+  const tool = PipelineDocumentSchema.parse({
+    structuredOutputMode: "tool",
+    stages: [{ instructions: "seed" }],
+  });
+  const prompted = PipelineDocumentSchema.parse({
+    structuredOutputMode: "prompted",
+    stages: [{ instructions: "seed" }],
+  });
+  const omitted = PipelineDocumentSchema.parse({
+    stages: [{ instructions: "seed" }],
+  });
+
+  assertEquals(native.structuredOutputMode, "native");
+  assertEquals(tool.structuredOutputMode, "tool");
+  assertEquals(prompted.structuredOutputMode, "prompted");
+  assertEquals(omitted.structuredOutputMode, undefined);
+});
+
+Deno.test("PipelineDocumentSchema rejects invalid structuredOutputMode values", () => {
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        structuredOutputMode: "auto",
+        stages: [{ instructions: "seed" }],
+      }),
+    Error,
+  );
+});
+
+Deno.test("PipelineDocumentSchema accepts repeat and rejects invalid values", () => {
+  const repeated = PipelineDocumentSchema.parse({
+    repeat: 3,
+    stages: [{ instructions: "seed" }],
+  });
+  assertEquals(repeated.repeat, 3);
+
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        repeat: 0,
         stages: [{ instructions: "seed" }],
       }),
     Error,
@@ -686,10 +1027,15 @@ Deno.test({
   permissions: { read: true },
   async fn() {
     const samplePaths = [
-      "./example.pipeline.yaml",
-      "./rp.pipeline.yaml",
-      "./sharegpt-rewrite.pipeline.yaml",
-      "./llm-arena-rewrite.pipeline.yaml",
+      "./examples/example.pipeline.yaml",
+      "./examples/rp.pipeline.yaml",
+      "./examples/sharegpt-rewrite.pipeline.yaml",
+      "./examples/05_lua_stage_flags.pipeline.yaml",
+      "./examples/06_lua_file_transform.pipeline.yaml",
+      "./examples/08_story_object_bridge.pipeline.yaml",
+      "./examples/09_lua_inline_think_postprocess.pipeline.yaml",
+      "./examples/10_sequential_generated_history.pipeline.yaml",
+      "./tests/workflows/delegate-sample.pipeline.yaml",
     ];
 
     for (const samplePath of samplePaths) {
@@ -697,4 +1043,150 @@ Deno.test({
       assertEquals(typeof pipeline.stages?.length, "number");
     }
   },
+});
+
+// ============================================================================
+// Removed provider fallback chain — strict rejection
+// ============================================================================
+
+Deno.test("PipelineDocumentSchema rejects removed models array", () => {
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      name: "multi-model-pipeline",
+      models: [{ model: "gpt-4o-mini", provider: "openai" }],
+      stages: [{ name: "seed", instructions: "Generate seed" }],
+    })
+  );
+});
+
+Deno.test("PipelineDocumentSchema accepts single model shorthand (backward compat)", () => {
+  const out = PipelineDocumentSchema.parse({
+    name: "simple-pipeline",
+    model: "qwen2.5:14b",
+    provider: "ollama",
+    stages: [{ name: "seed", instructions: "Generate" }],
+  });
+  assertEquals(out.model, "qwen2.5:14b");
+  assertEquals(out.provider, "ollama");
+});
+
+Deno.test("PipelineDocumentSchema accepts stage.model override", () => {
+  const out = PipelineDocumentSchema.parse({
+    name: "stage-model-override",
+    model: "gpt-4o-mini",
+    stages: [
+      { name: "fast-stage", instructions: "Quick pass" },
+      { name: "accurate-stage", instructions: "Deep refine", model: "gpt-4o" },
+    ],
+  });
+  assertEquals(out.stages[1].model, "gpt-4o");
+});
+
+Deno.test("PipelineDocumentSchema rejects model without required model field", () => {
+  assertThrows(
+    () =>
+      PipelineDocumentSchema.parse({
+        name: "bad-model",
+        models: [{ provider: "openai" }],
+        stages: [{ name: "seed", instructions: "Generate" }],
+      }),
+    Error,
+  );
+});
+
+Deno.test("PipelineDocumentSchema enforces resolved stage key uniqueness, strict rules, constrain bounds, and mode coherence", () => {
+  // Resolved stage key collision (id "foo" vs name "foo")
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      stages: [
+        { id: "foo", instructions: "A" },
+        { name: "foo", instructions: "B" },
+      ],
+    })
+  );
+
+  // Unknown key on ValidationRuleSchema rejected
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      validate: {
+        rules: [{ kind: "regex", pattern: "^ok$", flag: "i" }],
+      },
+    })
+  );
+
+  // Invalid constrain bounds and regex
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      constrain: { type: "string", minLength: 10, maxLength: 2 },
+    })
+  );
+  assertThrows(() =>
+    StageSchema.parse({
+      instructions: "A",
+      constrain: { type: "string", pattern: "[unclosed" },
+    })
+  );
+
+  // Pipeline name with path separator
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      name: "sub/pipe",
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // JSON format with stream readMode
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      input: { path: "in.json", format: "json", readMode: "stream" },
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // roleField === contentField on remap
+  assertThrows(() =>
+    PipelineDocumentSchema.parse({
+      input: {
+        path: "in.jsonl",
+        remap: { kind: "alpaca", roleField: "text", contentField: "text" },
+      },
+      stages: [{ instructions: "A" }],
+    })
+  );
+
+  // Lua at index 0 with explicit dependsOn can use previous_stage
+  const validLuaDag = PipelineDocumentSchema.parse({
+    stages: [
+      {
+        id: "consume",
+        mode: "lua",
+        dependsOn: ["seed"],
+        input: { source: "previous_stage" },
+        instructions: "Transform",
+        lua: { source: "inline", code: "return {}" },
+      },
+      { id: "seed", instructions: "Seed" },
+    ],
+  });
+  assertEquals(validLuaDag.stages.length, 2);
+
+  // retry rejected on lua & workflow_delegate
+  assertThrows(() =>
+    StageSchema.parse({
+      mode: "lua",
+      instructions: "Run",
+      lua: { source: "inline", code: "return {}" },
+      retry: { enabled: true, maxAttempts: 2 },
+    })
+  );
+  assertThrows(() =>
+    StageSchema.parse({
+      mode: "workflow_delegate",
+      instructions: "Delegate",
+      delegate: { workflowPath: "./child.yaml", inputFromPath: "x" },
+      retry: { enabled: true, maxAttempts: 2 },
+    })
+  );
 });

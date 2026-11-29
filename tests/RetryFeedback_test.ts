@@ -1,28 +1,7 @@
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { buildRetryFeedbackAppendix } from "../lib/RetryFeedback.ts";
 
-Deno.test("RetryFeedback formats invalid json failures", () => {
-  const text = buildRetryFeedbackAppendix({
-    attempt: 1,
-    maxAttempts: 3,
-    failureKind: "invalid_json",
-    reason: "Model output is not valid JSON",
-  });
-
-  assertStringIncludes(text, "Previous Attempt Failed:");
-  assertStringIncludes(text, "Failure Kind: invalid_json");
-  assertStringIncludes(text, "Retry Status:");
-  assertStringIncludes(text, "Next Attempt: 2 of 3");
-  assertStringIncludes(
-    text,
-    "Previous response was not valid JSON parseable by JSON.parse.",
-  );
-});
-
-Deno.test("RetryFeedback formats validator failures with issue list", () => {
+Deno.test("RetryFeedback formats validator failures as compact hint reasons", () => {
   const text = buildRetryFeedbackAppendix({
     attempt: 1,
     maxAttempts: 2,
@@ -31,8 +10,10 @@ Deno.test("RetryFeedback formats validator failures with issue list", () => {
     validationIssues: [{
       kind: "min_similarity_to_ref",
       path: "content",
-      message: "Similarity 0.410 is below minimum 0.450 when compared to ref 'original_target_content'",
-      hint: "Keep the final answer body semantically anchored to the original target turn.",
+      message:
+        "Similarity 0.410 is below minimum 0.450 when compared to ref 'original_target_content'",
+      hint:
+        "Keep the final answer body semantically anchored to the original target turn.",
       similarityScore: 0.41,
       similarityThreshold: 0.45,
       similarityDistance: 0.04,
@@ -41,38 +22,88 @@ Deno.test("RetryFeedback formats validator failures with issue list", () => {
     }],
   });
 
-  assertStringIncludes(text, "Failure Kind: validator_mismatch");
+  assertStringIncludes(text, "Previous Attempt Failed:");
+  assertStringIncludes(text, "- Attempt: 1");
+  assertStringIncludes(text, "- Reason:");
   assertStringIncludes(text, "Next Attempt: 2 of 2");
-  assertStringIncludes(text, "This is the final retry.");
-  assertStringIncludes(
-    text,
-    "Similarity 0.410 is below minimum 0.450 when compared to ref 'original_target_content'",
-  );
-  assertStringIncludes(text, "Hints:");
+  assertStringIncludes(text, "Final Retry:");
   assertStringIncludes(
     text,
     "Keep the final answer body semantically anchored to the original target turn.",
   );
+  assertEquals(
+    text.includes(
+      "Similarity 0.410 is below minimum 0.450 when compared to ref 'original_target_content'",
+    ),
+    false,
+  );
+  assertEquals(text.includes("Validation Issues:"), false);
+  assertEquals(text.includes("Hints:"), false);
   assertStringIncludes(text, "similarity_score: 0.410");
   assertStringIncludes(text, "threshold: 0.450");
   assertStringIncludes(text, "distance: 0.040");
   assertStringIncludes(text, "status: close");
   assertStringIncludes(text, "similarity_mode: detailed");
-  assertStringIncludes(text, "Fix Instructions:");
 });
 
-Deno.test("RetryFeedback formats invalid content payload failures", () => {
+Deno.test("RetryFeedback includes previous invalid output excerpt for not_regex validators only", () => {
   const text = buildRetryFeedbackAppendix({
-    attempt: 1,
-    failureKind: "invalid_content_output",
-    reason: "Turn rewrite output must contain content",
+    attempt: 2,
+    maxAttempts: 3,
+    failureKind: "validator_mismatch",
+    reason: "Model output failed stage validators",
+    previousOutput:
+      "Some dialogue <think>private thought</think> trailing dialogue",
+    validationIssues: [{
+      kind: "not_regex",
+      path: "content",
+      message: "Value matches forbidden regex '[^\\n]<think>|</think>[^\\n]'",
+      hint: "Do not place the <think> block inline with other text.",
+    }],
+    responseFormat: "text",
   });
 
+  assertStringIncludes(text, "Previous invalid output excerpt:");
   assertStringIncludes(
     text,
-    "The response must be exactly one JSON object containing string field 'content'.",
+    "Some dialogue <think>private thought</think> trailing dialogue",
   );
-  assertEquals(text.includes("Validation Issues:"), true);
+  assertStringIncludes(
+    text,
+    "Do not place the <think> block inline with other text.",
+  );
+  assertEquals(text.includes("Why This Is Wrong:"), false);
+  assertEquals(text.includes("Validation Issues:"), false);
+  assertEquals(text.includes("Hints:"), false);
+});
+
+Deno.test("RetryFeedback does not include previous output excerpt for non not_regex validators", () => {
+  const text = buildRetryFeedbackAppendix({
+    attempt: 2,
+    maxAttempts: 3,
+    failureKind: "validator_mismatch",
+    reason: "Model output failed stage validators",
+    previousOutput:
+      "Some dialogue <think>private thought</think> trailing dialogue",
+    validationIssues: [{
+      kind: "regex",
+      path: "content",
+      message:
+        "Value does not match regex '(?:^|\\n)<think>[\\s\\S]*?</think>(?=\\n|$)'",
+      hint: "Put the think block on its own line.",
+    }],
+    responseFormat: "text",
+  });
+
+  assertEquals(text.includes("Why This Is Wrong:"), false);
+  assertEquals(text.includes("Previous invalid output excerpt:"), false);
+  assertStringIncludes(text, "Put the think block on its own line.");
+  assertEquals(
+    text.includes(
+      "Value does not match regex '(?:^|\\n)<think>[\\s\\S]*?</think>(?=\\n|$)'",
+    ),
+    false,
+  );
 });
 
 Deno.test("RetryFeedback formats empty text output failures for rewrite retries", () => {
@@ -93,4 +124,35 @@ Deno.test("RetryFeedback formats empty text output failures for rewrite retries"
     text,
     "Do not include explanations, markdown, JSON, or extra wrapper text.",
   );
+});
+
+Deno.test("RetryFeedback does not duplicate metrics when two issues share a hint", () => {
+  const text = buildRetryFeedbackAppendix({
+    attempt: 1,
+    maxAttempts: 2,
+    failureKind: "validator_mismatch",
+    reason: "Similarity mismatch",
+    validationIssues: [
+      {
+        kind: "min_similarity_to_ref",
+        message: "Too low 1",
+        hint: "Stay on topic.",
+        similarityScore: 0.2,
+        similarityThreshold: 0.5,
+        similarityDistance: 0.3,
+        similarityStatus: "far",
+      },
+      {
+        kind: "max_similarity_to_path",
+        message: "Too high 2",
+        hint: "Stay on topic.",
+        similarityScore: 0.9,
+        similarityThreshold: 0.7,
+        similarityDistance: 0.2,
+        similarityStatus: "far",
+      },
+    ],
+  });
+  const metricCount = text.match(/similarity_score:/g)?.length ?? 0;
+  assertEquals(metricCount, 1);
 });

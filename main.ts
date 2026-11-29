@@ -3,32 +3,30 @@ import {
   PipelineParseError,
   PipelineValidationError,
 } from "./lib/PipelineLoader.ts";
-import {
-  StageExecutionEngine,
-  type StageExecutionResult,
-} from "./lib/StageExecutionEngine.ts";
-import {
-  ChatSession,
-  type ChatSessionBackendOptions,
-  type ChatSessionDebugHooks,
-  type CompletionSettings,
-} from "./lib/ChatSession.ts";
+import { type CompletionSettings } from "./lib/llm/types.ts";
 import {
   InputDatasetParseError,
   InputDatasetRemapError,
   InputDatasetValidationError,
-  loadInputDataset,
-  streamInputDataset,
 } from "./lib/InputDatasetLoader.ts";
 import { CliReporter, type ConsoleMode } from "./lib/CliReporter.ts";
-import type { PipelineProvider, StageInput } from "./structures/TaskSchema.ts";
-import { rewriteConversationRecord } from "./lib/ConversationRewrite.ts";
-import { validateStageValue } from "./lib/StageValidator.ts";
+import {
+  ensureParentDir,
+  resolveTaskName,
+  stringifyJson,
+  toErrorDetail,
+} from "./lib/RunUtils.ts";
+import type {
+  PipelineDocument,
+  PipelineProvider,
+} from "./structures/TaskSchema.ts";
 import { executeWorkflowFile } from "./lib/WorkflowRuntime.ts";
+import { resolve } from "@std/path";
 
 const EXIT_OK = 0;
 const EXIT_USAGE_OR_CONFIG_ERROR = 2;
 const EXIT_STAGE_EXECUTION_FAILED = 3;
+const EXIT_INTERRUPTED = 130;
 
 interface CliOptions {
   pipelinePath: string;
@@ -52,7 +50,8 @@ interface CliOptions {
 }
 
 type CliParseResult =
-  | { ok: true; options: CliOptions }
+  | { ok: true; help: true }
+  | { ok: true; help?: false; options: CliOptions }
   | { ok: false; message: string; showUsage: boolean };
 
 function usage(): string {
@@ -73,6 +72,10 @@ function usage(): string {
     "  --provider <name>       Provider: openai or ollama (or DATAGEN_PROVIDER env var)",
     "  --max-tokens <number>   Completion max tokens",
     "  --temperature <number>  Completion temperature",
+    "  --num-ctx <number>      Completion context window where supported",
+    "  --top-p <number>        Completion top-p / nucleus sampling",
+    "  --top-k <number>        Completion top-k sampling limit",
+    "  --min-p <number>        Completion min-p sampling threshold",
     "  --parallelism <number>  Max parallel workers for iter/record_transform stages",
     "  --resume <path>         Resume from checkpoint JSON path",
     "  --checkpoint-every <n>  Write checkpoint every N processed records (streaming runs)",
@@ -85,6 +88,9 @@ function usage(): string {
 }
 
 function parseNumberArg(raw: string, flagName: string): number | string {
+  if (!raw.trim()) {
+    return `Invalid value for ${flagName}: ${raw}`;
+  }
   const parsed = Number(raw);
   if (!Number.isFinite(parsed)) {
     return `Invalid value for ${flagName}: ${raw}`;
@@ -94,7 +100,7 @@ function parseNumberArg(raw: string, flagName: string): number | string {
 
 function parseCliArgs(args: string[]): CliParseResult {
   if (args.includes("--help")) {
-    return { ok: false, message: usage(), showUsage: false };
+    return { ok: true, help: true };
   }
 
   let pipelinePath: string | undefined;
@@ -119,7 +125,7 @@ function parseCliArgs(args: string[]): CliParseResult {
       continue;
     }
 
-    const takeValue = (flagName: string): string | null => {
+    const takeValue = (): string | null => {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
         return null;
@@ -128,28 +134,22 @@ function parseCliArgs(args: string[]): CliParseResult {
       return value;
     };
 
+    const failMissing = (flag: string): CliParseResult => ({
+      ok: false,
+      message: `Missing value for ${flag}`,
+      showUsage: true,
+    });
+
     switch (arg) {
       case "--model": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --model",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.model = value;
         break;
       }
       case "--console": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --console",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         if (
           value !== "summary" && value !== "warnings" && value !== "quiet" &&
           value !== "full"
@@ -174,114 +174,61 @@ function parseCliArgs(args: string[]): CliParseResult {
         options.showThoughts = true;
         break;
       case "--api-key": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --api-key",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.apiKey = value;
         break;
       }
       case "--http-referer": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --http-referer",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.httpReferer = value;
         break;
       }
       case "--x-title": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --x-title",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.xTitle = value;
         break;
       }
       case "--out": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --out",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.outputPath = value;
         break;
       }
       case "--context": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --context",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.contextInline = value;
         break;
       }
       case "--context-file": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --context-file",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.contextFilePath = value;
         break;
       }
       case "--output-dir": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --output-dir",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.outputDir = value;
         break;
       }
       case "--endpoint": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --endpoint",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.endpoint = value;
         break;
       }
       case "--provider": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --provider",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         if (value !== "openai" && value !== "ollama") {
           return {
             ok: false,
-            message: "Invalid value for --provider. Expected one of: openai, ollama",
+            message:
+              "Invalid value for --provider. Expected one of: openai, ollama",
             showUsage: true,
           };
         }
@@ -289,17 +236,17 @@ function parseCliArgs(args: string[]): CliParseResult {
         break;
       }
       case "--max-tokens": {
-        const value = takeValue(arg);
-        if (!value) {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--max-tokens");
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 0
+        ) {
           return {
             ok: false,
-            message: "Missing value for --max-tokens",
+            message: "Invalid value for --max-tokens. Expected integer >= 0",
             showUsage: true,
           };
-        }
-        const parsed = parseNumberArg(value, "--max-tokens");
-        if (typeof parsed === "string") {
-          return { ok: false, message: parsed, showUsage: true };
         }
         options.completionOptions = {
           ...options.completionOptions,
@@ -308,14 +255,8 @@ function parseCliArgs(args: string[]): CliParseResult {
         break;
       }
       case "--temperature": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --temperature",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--temperature");
         if (typeof parsed === "string") {
           return { ok: false, message: parsed, showUsage: true };
@@ -326,17 +267,77 @@ function parseCliArgs(args: string[]): CliParseResult {
         };
         break;
       }
-      case "--parallelism": {
-        const value = takeValue(arg);
-        if (!value) {
+      case "--num-ctx": {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--num-ctx");
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
+        ) {
           return {
             ok: false,
-            message: "Missing value for --parallelism",
+            message: "Invalid value for --num-ctx. Expected integer >= 1",
             showUsage: true,
           };
         }
+        options.completionOptions = {
+          ...options.completionOptions,
+          num_ctx: parsed,
+        };
+        break;
+      }
+      case "--top-p": {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--top-p");
+        if (typeof parsed === "string") {
+          return { ok: false, message: parsed, showUsage: true };
+        }
+        options.completionOptions = {
+          ...options.completionOptions,
+          top_p: parsed,
+        };
+        break;
+      }
+      case "--top-k": {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--top-k");
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 0
+        ) {
+          return {
+            ok: false,
+            message: "Invalid value for --top-k. Expected integer >= 0",
+            showUsage: true,
+          };
+        }
+        options.completionOptions = {
+          ...options.completionOptions,
+          top_k: parsed,
+        };
+        break;
+      }
+      case "--min-p": {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
+        const parsed = parseNumberArg(value, "--min-p");
+        if (typeof parsed === "string") {
+          return { ok: false, message: parsed, showUsage: true };
+        }
+        options.completionOptions = {
+          ...options.completionOptions,
+          min_p: parsed,
+        };
+        break;
+      }
+      case "--parallelism": {
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--parallelism");
-        if (typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1) {
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
+        ) {
           return {
             ok: false,
             message: "Invalid value for --parallelism. Expected integer >= 1",
@@ -347,31 +348,22 @@ function parseCliArgs(args: string[]): CliParseResult {
         break;
       }
       case "--resume": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --resume",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         options.resumePath = value;
         break;
       }
       case "--checkpoint-every": {
-        const value = takeValue(arg);
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --checkpoint-every",
-            showUsage: true,
-          };
-        }
+        const value = takeValue();
+        if (!value) return failMissing(arg);
         const parsed = parseNumberArg(value, "--checkpoint-every");
-        if (typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1) {
+        if (
+          typeof parsed === "string" || !Number.isInteger(parsed) || parsed < 1
+        ) {
           return {
             ok: false,
-            message: "Invalid value for --checkpoint-every. Expected integer >= 1",
+            message:
+              "Invalid value for --checkpoint-every. Expected integer >= 1",
             showUsage: true,
           };
         }
@@ -395,16 +387,6 @@ function parseCliArgs(args: string[]): CliParseResult {
   return { ok: true, options };
 }
 
-function toErrorDetail(error: unknown): Record<string, unknown> {
-  if (error instanceof Error) {
-    return {
-      name: error.name,
-      message: error.message,
-    };
-  }
-  return { message: String(error) };
-}
-
 function classifyTopLevelError(error: unknown): {
   errorType: string;
   hint?: string;
@@ -418,6 +400,9 @@ function classifyTopLevelError(error: unknown): {
     message.includes("http 403") ||
     message.includes("unauthorized") ||
     message.includes("forbidden") ||
+    message.includes("invalid api key") ||
+    message.includes("incorrect api key") ||
+    message.includes("no auth credentials") ||
     message.includes("authentication")
   ) {
     return {
@@ -430,25 +415,13 @@ function classifyTopLevelError(error: unknown): {
   return { errorType: "RuntimeError" };
 }
 
-function stringifyJson(value: unknown): string {
-  return JSON.stringify(
-    value,
-    (_key, currentValue) => {
-      if (currentValue instanceof Error) {
-        return toErrorDetail(currentValue);
-      }
-      return currentValue;
-    },
-    2,
-  );
-}
-
 function resolveProgressEnabled(options: CliOptions): boolean {
   if (options.progressEnabled !== undefined) {
     return options.progressEnabled;
   }
 
-  return options.consoleMode === "summary" || options.consoleMode === "warnings";
+  return options.consoleMode === "summary" ||
+    options.consoleMode === "warnings";
 }
 
 async function resolveInitialContext(
@@ -471,418 +444,16 @@ async function resolveInitialContext(
   return undefined;
 }
 
-function canUseStreamingRecordTransform(
-  stages: StageInput[],
-): boolean {
-  if (stages.length !== 1) return false;
-  const stage = stages[0];
-  if ((stage.mode ?? "batch") !== "record_transform") return false;
-  if (!stage.transform || stage.transform.kind !== "conversation_rewrite") return false;
-  return (stage.input?.source ?? "pipeline_input") === "pipeline_input";
-}
-
-async function runStreamingRecordTransform(
-  input: {
-    stage: StageInput;
-    stageIdentifier: string;
-    stageIndex: number;
-    inputRecords: AsyncGenerator<unknown>;
-    chatSession: ChatSession;
-    completionOptions: CompletionSettings;
-    reporter: CliReporter;
-    outputJsonlPath: string;
-    appendOutput: boolean;
-    checkpointPath?: string;
-    checkpointEvery?: number;
-    checkpointBaseOffset: number;
-    pipelinePath: string;
-    inputPath?: string;
-  },
-): Promise<StageExecutionResult & { processedCount: number }> {
-  const warnings: StageExecutionResult["warnings"] = [];
-  const traces: StageExecutionResult["traces"] = [];
-  const outputsByStage: StageExecutionResult["outputsByStage"] = {};
-  const stageStatuses: StageExecutionResult["stageStatuses"] = {
-    [input.stageIdentifier]: "executed",
-  };
-  const dependencyGraph: StageExecutionResult["dependencyGraph"] = {
-    [input.stageIdentifier]: [],
-  };
-
-  if (!input.appendOutput) {
-    await Deno.writeTextFile(input.outputJsonlPath, "");
-  }
-
-  let processedCount = 0;
-  for await (const record of input.inputRecords) {
-    const recordIndex = processedCount;
-    const inputContextSnapshot = {
-      currentIterItem: record,
-      priorStageOutputs: [] as Array<{ stageIdentifier: string; output: unknown }>,
-    };
-
-    const rewriteResult = await rewriteConversationRecord(
-      record,
-      input.stage,
-      () => input.chatSession.fork(),
-      input.completionOptions,
-    );
-
-    const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
-      warning.kind === "model_call_failed"
-    );
-    if (fatalRewriteWarning) {
-      const executionError = {
-        kind: "model_call_failed" as const,
-        stageIdentifier: input.stageIdentifier,
-        stageIndex: input.stageIndex,
-        message: fatalRewriteWarning.message,
-        retryable: false,
-      };
-      traces.push({
-        stageIdentifier: `${input.stageIdentifier}[${recordIndex}]`,
-        stageIndex: input.stageIndex,
-        stageStatus: "executed",
-        promptSnapshot: "",
-        inputContextSnapshot,
-        parsedJsonOutput: rewriteResult.record,
-        subtraces: rewriteResult.traces,
-        error: executionError,
-        success: false,
-      });
-      return {
-        ok: false,
-        traces,
-        outputsByStage,
-        warnings,
-        stageStatuses,
-        dependencyGraph,
-        failedStage: {
-          stageIdentifier: input.stageIdentifier,
-          stageIndex: input.stageIndex,
-          error: executionError,
-        },
-        processedCount,
-      };
-    }
-
-    const recordValidationResult = validateStageValue(
-      rewriteResult.record,
-      input.stage.validate,
-      { skipInapplicablePaths: true },
-    );
-    if (!recordValidationResult.success && (input.stage.validate?.onFailure ?? "fail") === "fail") {
-      const executionError = {
-        kind: "validator_mismatch" as const,
-        stageIdentifier: input.stageIdentifier,
-        stageIndex: input.stageIndex,
-        message: `Transformed record failed stage validators: ${
-          recordValidationResult.issues.map((issue) => issue.message).join("; ")
-        }`,
-        retryable: false,
-      };
-      traces.push({
-        stageIdentifier: `${input.stageIdentifier}[${recordIndex}]`,
-        stageIndex: input.stageIndex,
-        stageStatus: "executed",
-        promptSnapshot: "",
-        inputContextSnapshot,
-        parsedJsonOutput: rewriteResult.record,
-        validationIssues: recordValidationResult.issues,
-        subtraces: rewriteResult.traces,
-        error: executionError,
-        success: false,
-      });
-      return {
-        ok: false,
-        traces,
-        outputsByStage,
-        warnings,
-        stageStatuses,
-        dependencyGraph,
-        failedStage: {
-          stageIdentifier: input.stageIdentifier,
-          stageIndex: input.stageIndex,
-          error: executionError,
-        },
-        processedCount,
-      };
-    }
-
-    traces.push({
-      stageIdentifier: `${input.stageIdentifier}[${recordIndex}]`,
-      stageIndex: input.stageIndex,
-      stageStatus: "executed",
-      promptSnapshot: "",
-      inputContextSnapshot,
-      parsedJsonOutput: rewriteResult.record,
-      validationIssues: recordValidationResult.success ? undefined : recordValidationResult.issues,
-      subtraces: rewriteResult.traces,
-      success: true,
-    });
-
-    warnings.push(
-      ...rewriteResult.warnings.map((warning) => ({
-        stageIdentifier: input.stageIdentifier,
-        stageIndex: input.stageIndex,
-        recordIndex,
-        turnIndex: warning.turnIndex,
-        attempt: warning.attempt,
-        maxAttempts: warning.maxAttempts,
-        kind: warning.kind,
-        message: warning.message,
-        validatorName: warning.validatorName,
-      })),
-    );
-    if (!recordValidationResult.success) {
-      warnings.push(
-        ...recordValidationResult.issues.map((issue) => ({
-          stageIdentifier: input.stageIdentifier,
-          stageIndex: input.stageIndex,
-          recordIndex,
-          kind: `validator_mismatch.${issue.kind}`,
-          message: issue.message,
-          validatorName: issue.ruleName?.trim() || undefined,
-        })),
-      );
-    }
-
-    await Deno.writeTextFile(
-      input.outputJsonlPath,
-      `${JSON.stringify(rewriteResult.record)}\n`,
-      { append: true },
-    );
-    processedCount++;
-
-    input.reporter.onProgress({
-      stageIdentifier: input.stageIdentifier,
-      stageIndex: input.stageIndex,
-      mode: "record_transform",
-      current: processedCount,
-      warningsSoFar: warnings.length,
-    });
-
-    if (input.checkpointPath && input.checkpointEvery && processedCount % input.checkpointEvery === 0) {
-      await writeRunCheckpoint(input.checkpointPath, {
-        pipelinePath: input.pipelinePath,
-        inputPath: input.inputPath,
-        stageIdentifier: input.stageIdentifier,
-        nextRecordOffset: input.checkpointBaseOffset + processedCount,
-        outputJsonlPath: input.outputJsonlPath,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-  }
-
-  outputsByStage[input.stageIdentifier] = {
-    streamedOutputPath: input.outputJsonlPath,
-    processedCount,
-  };
-
-  if (input.checkpointPath) {
-    await writeRunCheckpoint(input.checkpointPath, {
-      pipelinePath: input.pipelinePath,
-      inputPath: input.inputPath,
-      stageIdentifier: input.stageIdentifier,
-      nextRecordOffset: input.checkpointBaseOffset + processedCount,
-      outputJsonlPath: input.outputJsonlPath,
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
-  return {
-    ok: true,
-    traces,
-    outputsByStage,
-    warnings,
-    stageStatuses,
-    dependencyGraph,
-    processedCount,
-  };
-}
-
-function buildRunReport(
-  input: {
-    pipelinePath: string;
-    pipelineName?: string;
-    model: string;
-    provider: PipelineProvider;
-    endpoint?: string;
-    inputPath?: string;
-    inputFormat?: string;
-    inputRecordCount?: number;
-    outputJsonlPath: string;
-    resumeFrom?: number;
-    processedCount?: number;
-    remainingCount?: number;
-    startedAt: Date;
-    endedAt: Date;
-    result: StageExecutionResult;
-  },
-): Record<string, unknown> {
-  return {
-    ok: input.result.ok,
-    pipeline: {
-      source: input.pipelinePath,
-      name: input.pipelineName,
-    },
-    model: input.model,
-    provider: input.provider,
-    endpoint: input.endpoint,
-    inputPath: input.inputPath,
-    inputFormat: input.inputFormat,
-    inputRecordCount: input.inputRecordCount,
-    outputJsonlPath: input.outputJsonlPath,
-    resumeFrom: input.resumeFrom,
-    processedCount: input.processedCount,
-    remainingCount: input.remainingCount,
-    startedAt: input.startedAt.toISOString(),
-    endedAt: input.endedAt.toISOString(),
-    durationMs: input.endedAt.getTime() - input.startedAt.getTime(),
-    result: input.result,
-  };
-}
-
-function resolveApiKey(options: CliOptions, pipelineApiKeyEnv?: string): string | undefined {
-  if (options.apiKey?.trim()) {
-    return options.apiKey.trim();
-  }
-
-  if (pipelineApiKeyEnv?.trim()) {
-    const envName = pipelineApiKeyEnv.trim();
-    const value = Deno.env.get(envName)?.trim();
-    if (value) return value;
-    throw new Error(
-      `Pipeline requires API key env '${envName}', but it is not set or is empty.`,
-    );
-  }
-
-  const fallbackEnvVars = [
-    "DATAGEN_OPENAI_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENROUTER_API_KEY",
-  ];
-
-  for (const envName of fallbackEnvVars) {
-    const value = Deno.env.get(envName)?.trim();
-    if (value) return value;
-  }
-
-  return undefined;
-}
-
-function resolvePreferredValue(
-  cliValue: string | undefined,
-  pipelineValue: string | undefined,
-  envNames: string[],
-): string | undefined {
-  if (cliValue?.trim()) {
-    return cliValue.trim();
-  }
-
-  if (pipelineValue?.trim()) {
-    return pipelineValue.trim();
-  }
-
-  for (const envName of envNames) {
-    const value = Deno.env.get(envName)?.trim();
-    if (value) return value;
-  }
-
-  return undefined;
-}
-
-function resolveProvider(
-  cliValue: PipelineProvider | undefined,
-  pipelineValue: PipelineProvider | undefined,
-): PipelineProvider {
-  if (cliValue) return cliValue;
-  if (pipelineValue) return pipelineValue;
-
-  const fromEnv = Deno.env.get("DATAGEN_PROVIDER")?.trim().toLowerCase();
-  if (fromEnv === "openai" || fromEnv === "ollama") {
-    return fromEnv;
-  }
-
-  return "openai";
-}
-
-function stageIdentifier(stage: StageInput, index: number): string {
-  return stage.id?.trim() || stage.name?.trim() || `stage-${index + 1}`;
-}
-
-function toJsonl(output: unknown): string {
-  if (Array.isArray(output)) {
-    return output.map((item) => JSON.stringify(item)).join("\n");
-  }
-  return JSON.stringify(output);
-}
-
-function resolveTaskName(
-  pipelineName: string | undefined,
-  pipelinePath: string,
-): string {
-  if (pipelineName?.trim()) return pipelineName.trim();
-  const pathParts = pipelinePath.split(/[/\\]/);
-  const fileName = pathParts[pathParts.length - 1] || "task";
-  return fileName.replace(/\.[^.]+$/, "") || "task";
-}
-
-function ensureParentDir(path: string): Promise<void> {
-  const parent = path.replace(/[\\/][^\\/]+$/, "");
-  return Deno.mkdir(parent, { recursive: true }).catch(() => {});
-}
-
-interface RunCheckpoint {
-  pipelinePath: string;
-  inputPath?: string;
-  stageIdentifier: string;
-  nextRecordOffset: number;
-  outputJsonlPath?: string;
-  updatedAt: string;
-}
-
-async function loadRunCheckpoint(path: string): Promise<RunCheckpoint> {
-  const text = await Deno.readTextFile(path);
-  const parsed = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object") {
-    throw new Error("Checkpoint file must contain a JSON object");
-  }
-  const candidate = parsed as Record<string, unknown>;
-  if (typeof candidate.pipelinePath !== "string" || candidate.pipelinePath.length === 0) {
-    throw new Error("Checkpoint is missing pipelinePath");
-  }
-  if (typeof candidate.stageIdentifier !== "string" || candidate.stageIdentifier.length === 0) {
-    throw new Error("Checkpoint is missing stageIdentifier");
-  }
-  if (!Number.isInteger(candidate.nextRecordOffset) || Number(candidate.nextRecordOffset) < 0) {
-    throw new Error("Checkpoint is missing valid nextRecordOffset");
-  }
-  return {
-    pipelinePath: candidate.pipelinePath,
-    inputPath: typeof candidate.inputPath === "string" ? candidate.inputPath : undefined,
-    stageIdentifier: candidate.stageIdentifier,
-    nextRecordOffset: Number(candidate.nextRecordOffset),
-    outputJsonlPath: typeof candidate.outputJsonlPath === "string"
-      ? candidate.outputJsonlPath
-      : undefined,
-    updatedAt: typeof candidate.updatedAt === "string"
-      ? candidate.updatedAt
-      : new Date().toISOString(),
-  };
-}
-
-async function writeRunCheckpoint(path: string, checkpoint: RunCheckpoint): Promise<void> {
-  await ensureParentDir(path);
-  await Deno.writeTextFile(path, JSON.stringify(checkpoint, null, 2));
-}
-
 export async function runMain(args: string[]): Promise<number> {
   const parsed = parseCliArgs(args);
   if (!parsed.ok) {
     console.error(parsed.message);
     if (parsed.showUsage) console.error(`\n${usage()}`);
-    return parsed.message === usage() ? EXIT_OK : EXIT_USAGE_OR_CONFIG_ERROR;
+    return EXIT_USAGE_OR_CONFIG_ERROR;
+  }
+  if (parsed.help) {
+    console.log(usage());
+    return EXIT_OK;
   }
 
   const { options } = parsed;
@@ -904,22 +475,40 @@ export async function runMain(args: string[]): Promise<number> {
     console.error(
       `Failed to load initial context: ${toErrorDetail(error).message}`,
     );
+    reporter.dispose();
     return EXIT_USAGE_OR_CONFIG_ERROR;
   }
 
   const startedAt = new Date();
+  const abortController = new AbortController();
+  let interruptCount = 0;
+  const onInterrupt = () => {
+    interruptCount++;
+    if (interruptCount === 1) {
+      console.error(
+        "Interrupt received; finishing current operation and writing report...",
+      );
+      abortController.abort();
+      return;
+    }
+    console.error("Second interrupt received; exiting immediately.");
+    Deno.exit(EXIT_INTERRUPTED);
+  };
+  try {
+    Deno.addSignalListener("SIGINT", onInterrupt);
+  } catch {
+    // Some embedded/test runtimes may not support signal listeners.
+  }
 
   let reportPath = options.outputPath;
-  let loadedPipelineName: string | undefined;
-  let loadedPipelineOutputDir: string | undefined;
+  let loadedPipeline: PipelineDocument | undefined;
 
   try {
-    const loadedPipeline = await loadPipelineFromFile(options.pipelinePath);
-    loadedPipelineName = loadedPipeline.name;
-    loadedPipelineOutputDir = loadedPipeline.outputDir;
+    loadedPipeline = await loadPipelineFromFile(options.pipelinePath);
 
     const run = await executeWorkflowFile({
       pipelinePath: options.pipelinePath,
+      pipeline: loadedPipeline,
       overrides: {
         model: options.model,
         apiKey: options.apiKey,
@@ -939,24 +528,47 @@ export async function runMain(args: string[]): Promise<number> {
       reporter,
       allowStreaming: true,
       writeArtifacts: true,
+      abortSignal: abortController.signal,
     });
     reportPath = run.reportPath;
-    if (options.consoleMode !== "warnings") {
-      reporter.printWarnings(run.warnings);
+
+    if (run.result.ok) {
+      reporter.finishSuccess({
+        outputJsonlPath: run.outputJsonlPath,
+        reportPath: run.reportPath,
+        warningsCount: run.warnings.length,
+        durationMs: run.durationMs,
+        stageMeta: run.result.stageMeta,
+      });
+    } else {
+      const interrupted = run.result.failedStage?.error.kind === "interrupted";
+      reporter.finishFailure({
+        label: interrupted ? "Interrupted" : "Failed",
+        errorType: interrupted ? "Interrupted" : "StageExecutionError",
+        hint: run.result.failedStage?.error.message,
+        reportPath: run.reportPath,
+        durationMs: run.durationMs,
+      });
     }
-    reporter.finishSuccess({
-      outputJsonlPath: run.outputJsonlPath,
-      reportPath: run.reportPath,
-      warningsCount: run.warnings.length,
-      durationMs: run.durationMs,
-    });
+
     if (options.consoleMode === "full") {
-      reporter.printFullReport(run.reportJson);
+      reporter.printFullReport(run.reportJson, !run.result.ok);
     }
-    return run.result.ok ? EXIT_OK : EXIT_STAGE_EXECUTION_FAILED;
+    return run.result.failedStage?.error.kind === "interrupted"
+      ? EXIT_INTERRUPTED
+      : run.result.ok
+      ? EXIT_OK
+      : EXIT_STAGE_EXECUTION_FAILED;
   } catch (error) {
     const endedAt = new Date();
-    const classifiedRuntimeError = classifyTopLevelError(error);
+    const isKnownConfigError = error instanceof PipelineParseError ||
+      error instanceof PipelineValidationError ||
+      error instanceof InputDatasetParseError ||
+      error instanceof InputDatasetValidationError ||
+      error instanceof InputDatasetRemapError;
+    const classifiedRuntimeError = isKnownConfigError
+      ? undefined
+      : classifyTopLevelError(error);
     const errorType = error instanceof PipelineParseError
       ? "PipelineParseError"
       : error instanceof PipelineValidationError
@@ -967,32 +579,27 @@ export async function runMain(args: string[]): Promise<number> {
       ? "InputDatasetValidationError"
       : error instanceof InputDatasetRemapError
       ? "InputDatasetRemapError"
-      : classifiedRuntimeError.errorType;
+      : classifiedRuntimeError!.errorType;
 
-    if (!loadedPipelineName || !loadedPipelineOutputDir) {
-      try {
-        const pipeline = await loadPipelineFromFile(options.pipelinePath);
-        loadedPipelineName = pipeline.name;
-        loadedPipelineOutputDir = pipeline.outputDir;
-      } catch {
-        // Keep fallback below when pipeline cannot be loaded.
-      }
-    }
     reportPath ??= (() => {
-      const outputDir = options.outputDir ?? loadedPipelineOutputDir ?? "./output";
-      const taskName = resolveTaskName(loadedPipelineName, options.pipelinePath);
-      return `${outputDir.replace(/[\\/]+$/, "")}/${taskName}.report.json`;
+      const outputDir = options.outputDir ?? loadedPipeline?.outputDir ??
+        "./output";
+      const taskName = resolveTaskName(
+        loadedPipeline?.name,
+        options.pipelinePath,
+        { fallbackOnInvalidName: true },
+      );
+      return resolve(outputDir, `${taskName}.report.json`);
     })();
-    await ensureParentDir(reportPath);
 
     const failureReport = stringifyJson({
       ok: false,
       errorType,
-      errorHint: classifiedRuntimeError.hint,
+      errorHint: classifiedRuntimeError?.hint,
       error: toErrorDetail(error),
       pipeline: {
         source: options.pipelinePath,
-        name: loadedPipelineName,
+        name: loadedPipeline?.name,
       },
       model: fallbackModel,
       startedAt: startedAt.toISOString(),
@@ -1000,10 +607,19 @@ export async function runMain(args: string[]): Promise<number> {
       durationMs: endedAt.getTime() - startedAt.getTime(),
     });
 
-    await Deno.writeTextFile(reportPath, failureReport);
+    try {
+      await ensureParentDir(reportPath);
+      await Deno.writeTextFile(reportPath, failureReport);
+    } catch (writeError) {
+      console.error(
+        `Failed to write failure report '${reportPath}': ${
+          toErrorDetail(writeError).message
+        }`,
+      );
+    }
     reporter.finishFailure({
       errorType,
-      hint: classifiedRuntimeError.hint,
+      hint: classifiedRuntimeError?.hint,
       reportPath,
       durationMs: endedAt.getTime() - startedAt.getTime(),
     });
@@ -1011,6 +627,13 @@ export async function runMain(args: string[]): Promise<number> {
       reporter.printFullReport(failureReport, true);
     }
     return EXIT_USAGE_OR_CONFIG_ERROR;
+  } finally {
+    reporter.dispose();
+    try {
+      Deno.removeSignalListener("SIGINT", onInterrupt);
+    } catch {
+      // Ignore runtimes that did not register the listener.
+    }
   }
 }
 

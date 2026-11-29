@@ -1,14 +1,19 @@
-import { assertEquals } from "https://deno.land/std@0.203.0/assert/mod.ts";
+import { assertEquals } from "@std/assert";
 import { calculateTextSimilarity } from "../lib/TextSimilarity.ts";
 
 Deno.test("TextSimilarity returns 1 for exact and normalized matches", () => {
-  assertEquals(calculateTextSimilarity("Hello world", "Hello world").similarity, 1);
+  assertEquals(
+    calculateTextSimilarity("Hello world", "Hello world").similarity,
+    1,
+  );
   assertEquals(
     calculateTextSimilarity("Hello,   WORLD!", " hello world ").similarity,
     1,
   );
   assertEquals(
-    calculateTextSimilarity("Hello,   WORLD!", " hello world ", { mode: "detailed" })
+    calculateTextSimilarity("Hello,   WORLD!", " hello world ", {
+      mode: "detailed",
+    })
       .similarity,
     1,
   );
@@ -87,5 +92,13 @@ Deno.test("TextSimilarity detailed mode exposes component metrics", () => {
 Deno.test("TextSimilarity handles empty-string edge cases", () => {
   assertEquals(calculateTextSimilarity("", "").similarity, 1);
   assertEquals(calculateTextSimilarity("", "hello").similarity, 0);
-  assertEquals(calculateTextSimilarity("", "", { mode: "detailed" }).similarity, 1);
+  assertEquals(
+    calculateTextSimilarity("", "", { mode: "detailed" }).similarity,
+    1,
+  );
+  assertEquals(
+    calculateTextSimilarity("ok", "hi", { mode: "detailed" }).similarity,
+    0,
+  );
+  assertEquals(calculateTextSimilarity("???", "!!!").similarity, 0);
 });

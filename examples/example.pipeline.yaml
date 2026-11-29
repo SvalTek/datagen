@@ -41,7 +41,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -66,7 +72,8 @@ stages:
                 min: 0
   - name: quality_cleanup
     instructions: >
-      Using prior stage outputs, normalize and validate each record.
+      Normalize and validate each record from the seed stage.
+      There are {{ outputsByStage.seed_accounts.records | length }} records to process.
       Return a JSON object with "records" containing exactly the same number of items.
       Enforce:
       - no duplicate accountId
@@ -93,7 +100,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -146,7 +159,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -214,7 +233,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
