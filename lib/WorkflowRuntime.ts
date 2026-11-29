@@ -112,7 +112,8 @@ async function resolveCanonicalWorkflowPath(path: string): Promise<string> {
     return await Deno.realPath(path);
   } catch (error) {
     throw new Error(
-      `Workflow path '${path}' could not be resolved: ${error instanceof Error ? error.message : String(error)
+      `Workflow path '${path}' could not be resolved: ${
+        error instanceof Error ? error.message : String(error)
       }`,
       { cause: error },
     );
@@ -325,7 +326,7 @@ async function writeFileAtomically(
     await Deno.writeTextFile(tempPath, content);
     await Deno.rename(tempPath, path);
   } catch (error) {
-    await Deno.remove(tempPath).catch(() => { });
+    await Deno.remove(tempPath).catch(() => {});
     throw error;
   }
 }
@@ -650,8 +651,9 @@ async function runStreamingRecordTransform(
         kind: "validator_mismatch" as const,
         stageIdentifier: input.stageIdentifier,
         stageIndex: input.stageIndex,
-        message: `Transformed record failed stage validators: ${recordValidationResult.issues.map((issue) => issue.message).join("; ")
-          }`,
+        message: `Transformed record failed stage validators: ${
+          recordValidationResult.issues.map((issue) => issue.message).join("; ")
+        }`,
         retryable: false,
       };
       traces.push({
@@ -963,7 +965,8 @@ export async function executeWorkflowFile(
   });
   if (concurrentHistoryStage) {
     throw new PipelineValidationError(
-      `Pipeline configuration is invalid: includeHistory requires sequential execution, but stage '${concurrentHistoryStage.id ?? concurrentHistoryStage.name ?? "iter"
+      `Pipeline configuration is invalid: includeHistory requires sequential execution, but stage '${
+        concurrentHistoryStage.id ?? concurrentHistoryStage.name ?? "iter"
       }' has effective parallelism greater than 1`,
     );
   }
@@ -975,7 +978,8 @@ export async function executeWorkflowFile(
     ? await resolveCanonicalWorkflowPath(checkpoint.pipelinePath).catch(
       (error) => {
         throw new Error(
-          `Checkpoint references a missing workflow file '${checkpoint.pipelinePath}': ${error instanceof Error ? error.message : String(error)
+          `Checkpoint references a missing workflow file '${checkpoint.pipelinePath}': ${
+            error instanceof Error ? error.message : String(error)
           }`,
           { cause: error },
         );
@@ -1033,8 +1037,8 @@ export async function executeWorkflowFile(
   const loadedInput = shouldUseStreamingPath || hasOverrideRecords
     ? undefined
     : effectiveInput
-      ? await loadInputDataset(effectiveInput)
-      : undefined;
+    ? await loadInputDataset(effectiveInput)
+    : undefined;
   const streamingInputRecordCount = shouldUseStreamingPath && effectiveInput
     ? await countInputDatasetRecords(effectiveInput)
     : undefined;
@@ -1085,7 +1089,7 @@ export async function executeWorkflowFile(
   if (
     checkpoint?.outputJsonlPath &&
     normalizeComparablePath(checkpoint.outputJsonlPath) !==
-    normalizeComparablePath(outputJsonlPath)
+      normalizeComparablePath(outputJsonlPath)
   ) {
     throw new Error(
       `Checkpoint outputJsonlPath '${checkpoint.outputJsonlPath}' does not match current output path '${outputJsonlPath}'`,
@@ -1101,7 +1105,7 @@ export async function executeWorkflowFile(
     if (
       checkpoint.inputPath && effectiveInput?.path &&
       normalizeComparablePath(checkpoint.inputPath) !==
-      normalizeComparablePath(effectiveInput.path)
+        normalizeComparablePath(effectiveInput.path)
     ) {
       throw new Error(
         `Checkpoint inputPath '${checkpoint.inputPath}' does not match current input path '${effectiveInput.path}'`,
@@ -1207,7 +1211,7 @@ export async function executeWorkflowFile(
           pipelinePath: resolvedChildPath,
           overrides: childOverrides,
           initialContext: (request.delegate.inputAs ?? "initial_context") ===
-            "initial_context"
+              "initial_context"
             ? request.mappedInput
             : undefined,
           pipelineInputRecordsOverride:
@@ -1325,147 +1329,147 @@ export async function executeWorkflowFile(
       repeatCount > 1 ? 1 : undefined,
     )
     : shouldUseStreamingPath
-      ? await runStreamingRecordTransform({
-        pipeline,
-        stage: pipeline.stages[0],
-        stageIdentifier: currentStageIdentifier,
-        stageIndex: 0,
-        inputRecords: streamInputDataset(effectiveInput!),
-        llmExecutor,
-        modelConfig: {
-          ...modelConfig,
-          model: pipeline.stages[0].model?.trim() || modelConfig.model,
-        },
-        initialContext: input.initialContext,
-        initialLlmRunsByStage: checkpoint?.llmRunsByStage,
-        completionOptions,
-        reporter: input.reporter,
-        outputJsonlPath,
-        appendOutput: Boolean(input.overrides.resumePath),
-        checkpointPath: wantsResumeOrCheckpoint ? checkpointPath : undefined,
-        checkpointEvery: input.overrides.checkpointEvery,
-        checkpointBaseOffset: effectiveInput?.offset ?? 0,
-        pipelinePath: input.pipelinePath,
-        resolvedPipelinePath: resolvedWorkflowPath,
-        inputPath: effectiveInput?.path,
-        writeArtifacts,
-        totalRecords: streamingInputRecordCount,
-        abortSignal: input.abortSignal,
-      })
-      : await (async () => {
-        if (repeatCount <= 1) {
-          return await buildEngine().executeStages(
-            pipeline.stages,
-            input.initialContext,
-            effectiveInputRecords,
-            input.abortSignal,
+    ? await runStreamingRecordTransform({
+      pipeline,
+      stage: pipeline.stages[0],
+      stageIdentifier: currentStageIdentifier,
+      stageIndex: 0,
+      inputRecords: streamInputDataset(effectiveInput!),
+      llmExecutor,
+      modelConfig: {
+        ...modelConfig,
+        model: pipeline.stages[0].model?.trim() || modelConfig.model,
+      },
+      initialContext: input.initialContext,
+      initialLlmRunsByStage: checkpoint?.llmRunsByStage,
+      completionOptions,
+      reporter: input.reporter,
+      outputJsonlPath,
+      appendOutput: Boolean(input.overrides.resumePath),
+      checkpointPath: wantsResumeOrCheckpoint ? checkpointPath : undefined,
+      checkpointEvery: input.overrides.checkpointEvery,
+      checkpointBaseOffset: effectiveInput?.offset ?? 0,
+      pipelinePath: input.pipelinePath,
+      resolvedPipelinePath: resolvedWorkflowPath,
+      inputPath: effectiveInput?.path,
+      writeArtifacts,
+      totalRecords: streamingInputRecordCount,
+      abortSignal: input.abortSignal,
+    })
+    : await (async () => {
+      if (repeatCount <= 1) {
+        return await buildEngine().executeStages(
+          pipeline.stages,
+          input.initialContext,
+          effectiveInputRecords,
+          input.abortSignal,
+        );
+      }
+
+      const aggregatedOutputsByStage: Record<string, unknown[]> = {};
+      const aggregatedWarnings: StageExecutionResult["warnings"] = [];
+      const aggregatedInfos: NonNullable<StageExecutionResult["infos"]> = [];
+      const aggregatedTraces: StageExecutionResult["traces"] = [];
+      const aggregatedLlmRunsByStage: LlmRunsByStage = {};
+      let lastIterationResult: StageExecutionResult | undefined;
+
+      for (let repeatIndex = 0; repeatIndex < repeatCount; repeatIndex++) {
+        if (input.abortSignal?.aborted) {
+          return buildInterruptedResult(
+            pipeline.stages[0],
+            0,
+            repeatIndex + 1,
+            aggregatedTraces,
+            aggregatedOutputsByStage,
+            aggregatedWarnings,
+            aggregatedInfos,
+            lastIterationResult?.stageStatuses,
+            lastIterationResult?.dependencyGraph,
+            aggregatedLlmRunsByStage,
           );
         }
 
-        const aggregatedOutputsByStage: Record<string, unknown[]> = {};
-        const aggregatedWarnings: StageExecutionResult["warnings"] = [];
-        const aggregatedInfos: NonNullable<StageExecutionResult["infos"]> = [];
-        const aggregatedTraces: StageExecutionResult["traces"] = [];
-        const aggregatedLlmRunsByStage: LlmRunsByStage = {};
-        let lastIterationResult: StageExecutionResult | undefined;
+        const iterationEngine = buildEngine();
+        const iterationResult = await iterationEngine.executeStages(
+          pipeline.stages,
+          input.initialContext,
+          effectiveInputRecords,
+          input.abortSignal,
+        );
 
-        for (let repeatIndex = 0; repeatIndex < repeatCount; repeatIndex++) {
-          if (input.abortSignal?.aborted) {
-            return buildInterruptedResult(
-              pipeline.stages[0],
-              0,
-              repeatIndex + 1,
-              aggregatedTraces,
-              aggregatedOutputsByStage,
-              aggregatedWarnings,
-              aggregatedInfos,
-              lastIterationResult?.stageStatuses,
-              lastIterationResult?.dependencyGraph,
-              aggregatedLlmRunsByStage,
-            );
-          }
+        aggregatedTraces.push(
+          ...iterationResult.traces.map((trace) => ({
+            ...trace,
+            repeatIndex: repeatIndex + 1,
+          })),
+        );
+        aggregatedWarnings.push(
+          ...iterationResult.warnings.map((warning) => ({
+            ...warning,
+            repeatIndex: repeatIndex + 1,
+          })),
+        );
+        aggregatedInfos.push(
+          ...(iterationResult.infos ?? []).map((info) => ({
+            ...info,
+            repeatIndex: repeatIndex + 1,
+          })),
+        );
 
-          const iterationEngine = buildEngine();
-          const iterationResult = await iterationEngine.executeStages(
-            pipeline.stages,
-            input.initialContext,
-            effectiveInputRecords,
-            input.abortSignal,
-          );
-
-          aggregatedTraces.push(
-            ...iterationResult.traces.map((trace) => ({
-              ...trace,
-              repeatIndex: repeatIndex + 1,
-            })),
-          );
-          aggregatedWarnings.push(
-            ...iterationResult.warnings.map((warning) => ({
-              ...warning,
-              repeatIndex: repeatIndex + 1,
-            })),
-          );
-          aggregatedInfos.push(
-            ...(iterationResult.infos ?? []).map((info) => ({
-              ...info,
-              repeatIndex: repeatIndex + 1,
-            })),
-          );
-
-          for (
-            const [stageKey, stageOutput] of Object.entries(
-              iterationResult.outputsByStage,
-            )
-          ) {
-            (aggregatedOutputsByStage[stageKey] ??= []).push(stageOutput);
-          }
-          for (
-            const [stageKey, stageRuns] of Object.entries(
-              iterationResult.llmRunsByStage ?? {},
-            )
-          ) {
-            const aggregated = aggregatedLlmRunsByStage[stageKey] ?? {
-              runs: [],
-              totals: { ...ZERO_LLM_USAGE },
-            };
-            aggregated.runs.push(...stageRuns.runs);
-            aggregated.totals = addLlmUsage(aggregated.totals, stageRuns.totals);
-            aggregated.last = stageRuns.last;
-            aggregatedLlmRunsByStage[stageKey] = aggregated;
-          }
-
-          lastIterationResult = iterationResult;
-          if (!iterationResult.ok) {
-            return {
-              ok: false,
-              traces: aggregatedTraces,
-              outputsByStage: aggregatedOutputsByStage,
-              llmRunsByStage: aggregatedLlmRunsByStage,
-              warnings: aggregatedWarnings,
-              infos: aggregatedInfos,
-              stageStatuses: iterationResult.stageStatuses,
-              dependencyGraph: iterationResult.dependencyGraph,
-              failedStage: iterationResult.failedStage
-                ? {
-                  ...iterationResult.failedStage,
-                  repeatIndex: repeatIndex + 1,
-                }
-                : undefined,
-            } satisfies StageExecutionResult;
-          }
+        for (
+          const [stageKey, stageOutput] of Object.entries(
+            iterationResult.outputsByStage,
+          )
+        ) {
+          (aggregatedOutputsByStage[stageKey] ??= []).push(stageOutput);
+        }
+        for (
+          const [stageKey, stageRuns] of Object.entries(
+            iterationResult.llmRunsByStage ?? {},
+          )
+        ) {
+          const aggregated = aggregatedLlmRunsByStage[stageKey] ?? {
+            runs: [],
+            totals: { ...ZERO_LLM_USAGE },
+          };
+          aggregated.runs.push(...stageRuns.runs);
+          aggregated.totals = addLlmUsage(aggregated.totals, stageRuns.totals);
+          aggregated.last = stageRuns.last;
+          aggregatedLlmRunsByStage[stageKey] = aggregated;
         }
 
-        return {
-          ok: true,
-          traces: aggregatedTraces,
-          outputsByStage: aggregatedOutputsByStage,
-          llmRunsByStage: aggregatedLlmRunsByStage,
-          warnings: aggregatedWarnings,
-          infos: aggregatedInfos,
-          stageStatuses: lastIterationResult?.stageStatuses ?? {},
-          dependencyGraph: lastIterationResult?.dependencyGraph ?? {},
-        } satisfies StageExecutionResult;
-      })();
+        lastIterationResult = iterationResult;
+        if (!iterationResult.ok) {
+          return {
+            ok: false,
+            traces: aggregatedTraces,
+            outputsByStage: aggregatedOutputsByStage,
+            llmRunsByStage: aggregatedLlmRunsByStage,
+            warnings: aggregatedWarnings,
+            infos: aggregatedInfos,
+            stageStatuses: iterationResult.stageStatuses,
+            dependencyGraph: iterationResult.dependencyGraph,
+            failedStage: iterationResult.failedStage
+              ? {
+                ...iterationResult.failedStage,
+                repeatIndex: repeatIndex + 1,
+              }
+              : undefined,
+          } satisfies StageExecutionResult;
+        }
+      }
+
+      return {
+        ok: true,
+        traces: aggregatedTraces,
+        outputsByStage: aggregatedOutputsByStage,
+        llmRunsByStage: aggregatedLlmRunsByStage,
+        warnings: aggregatedWarnings,
+        infos: aggregatedInfos,
+        stageStatuses: lastIterationResult?.stageStatuses ?? {},
+        dependencyGraph: lastIterationResult?.dependencyGraph ?? {},
+      } satisfies StageExecutionResult;
+    })();
   const endedAt = new Date();
   result.stageMeta = buildStageMeta(result);
 
@@ -1514,10 +1518,10 @@ export async function executeWorkflowFile(
     completedRepeats: shouldUseStreamingPath
       ? undefined
       : result.ok
-        ? repeatCount
-        : result.failedStage?.repeatIndex
-          ? result.failedStage.repeatIndex - 1
-          : 0,
+      ? repeatCount
+      : result.failedStage?.repeatIndex
+      ? result.failedStage.repeatIndex - 1
+      : 0,
     processedCount: shouldUseStreamingPath
       ? streamedProcessedCount
       : effectiveInputRecords?.length,

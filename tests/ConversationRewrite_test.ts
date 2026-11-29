@@ -241,7 +241,7 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
   assertEquals(
     finalPrompt,
     "<instructions>\nRewrite the assistant turn.\n</instructions>\n\n" +
-    "<target_turn>\nHello there\n</target_turn>",
+      "<target_turn>\nHello there\n</target_turn>",
   );
 });
 
@@ -302,7 +302,7 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
   const targetTurnAt = finalPrompt.indexOf("<target_turn>\n");
   assertEquals(
     contextAt < examplesAt && examplesAt < rulesAt &&
-    rulesAt < stageInstructionsAt && stageInstructionsAt < targetTurnAt,
+      rulesAt < stageInstructionsAt && stageInstructionsAt < targetTurnAt,
     true,
   );
   // The system channel holds the agent role, stage.system and the agent
@@ -314,7 +314,7 @@ Deno.test("rewriteConversationRecord keeps examples instructional and source his
   );
   assertEquals(
     systemMessage.includes("<context>\n") ||
-    systemMessage.includes("<examples>\n"),
+      systemMessage.includes("<examples>\n"),
     false,
   );
   assertStringIncludes(
@@ -1017,7 +1017,7 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
   );
   assertEquals(
     secondPrompt.indexOf("<previous_attempt>") <
-    secondPrompt.indexOf("<target_turn>"),
+      secondPrompt.indexOf("<target_turn>"),
     true,
   );
   assertEquals(secondPrompt.trimEnd().endsWith("</target_turn>"), true);
@@ -1685,4 +1685,133 @@ return turn
     Error,
     "aborted",
   );
+});
+
+Deno.test("rewriteConversationRecord propagates fatal authorization errors from turnPreprocess and turnPostprocess", async () => {
+  const preprocessPayloads: ChatTransportPayload[] = [];
+  const preprocessStage: StageInput = {
+    instructions: "Rewrite assistant turns.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPreprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local note = LLM.generate("check"):await()
+local turn = Object.clone(ctx.turn)
+turn.note = note
+return turn
+`,
+      },
+    },
+  };
+
+  const preprocessAuthFactory = () => {
+    const transport: ChatTransport = {
+      endpoint: "mock://auth-preprocess",
+      request(payload) {
+        preprocessPayloads.push(payload);
+        return Promise.reject(
+          Object.assign(new Error("Bad credentials"), { statusCode: 401 }),
+        );
+      },
+    };
+    const executor = new TestLlmExecutor("mock-model", {}, transport);
+    return new ConversationRewriteAgent(executor, {
+      provider: "openai",
+      model: "mock-model",
+      endpoint: "http://mock.local",
+    });
+  };
+
+  const preResult = await rewriteConversationRecord({
+    record: {
+      conversations: [
+        { from: "human", value: "Q1" },
+        { from: "gpt", value: "A1" },
+        { from: "human", value: "Q2" },
+        { from: "gpt", value: "A2" },
+      ],
+    },
+    stage: preprocessStage,
+    agentFactory: preprocessAuthFactory,
+  });
+
+  assertEquals(preprocessPayloads.length, 1);
+  assertEquals(preResult.warnings.length, 1);
+  assertEquals(preResult.warnings[0].kind, "model_call_failed");
+  assertEquals(preResult.warnings[0].fatalAuthorization, true);
+  assertStringIncludes(preResult.warnings[0].message, "Bad credentials");
+
+  const postprocessPayloads: ChatTransportPayload[] = [];
+  const postprocessStage: StageInput = {
+    instructions: "Rewrite assistant turns.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      turnPostprocess: {
+        source: "inline",
+        code: `
+local ctx = ...
+local note = LLM.generate("postprocess"):await()
+local turn = Object.clone(ctx.turn)
+turn.note = note
+return turn
+`,
+      },
+    },
+  };
+
+  let callCount = 0;
+  const postprocessAuthFactory = () => {
+    const transport: ChatTransport = {
+      endpoint: "mock://auth-postprocess",
+      request(payload) {
+        postprocessPayloads.push(payload);
+        callCount++;
+        if (callCount === 1) {
+          return Promise.resolve({
+            choices: [{ message: { content: "Rewritten turn 1" } }],
+          });
+        }
+        return Promise.reject(
+          Object.assign(new Error("Bad credentials"), { statusCode: 403 }),
+        );
+      },
+    };
+    const executor = new TestLlmExecutor("mock-model", {}, transport);
+    return new ConversationRewriteAgent(executor, {
+      provider: "openai",
+      model: "mock-model",
+      endpoint: "http://mock.local",
+    });
+  };
+
+  const postResult = await rewriteConversationRecord({
+    record: {
+      conversations: [
+        { from: "human", value: "Q1" },
+        { from: "gpt", value: "A1" },
+        { from: "human", value: "Q2" },
+        { from: "gpt", value: "A2" },
+      ],
+    },
+    stage: postprocessStage,
+    agentFactory: postprocessAuthFactory,
+  });
+
+  assertEquals(postprocessPayloads.length, 2);
+  assertEquals(postResult.warnings.length, 1);
+  assertEquals(postResult.warnings[0].kind, "model_call_failed");
+  assertEquals(postResult.warnings[0].fatalAuthorization, true);
+  assertStringIncludes(postResult.warnings[0].message, "Bad credentials");
 });

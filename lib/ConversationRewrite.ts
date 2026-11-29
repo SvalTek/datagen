@@ -14,7 +14,11 @@ import type {
   LlmRunMetadata,
   LlmRunsByStage,
 } from "./llm/types.ts";
-import { isAuthorizationError, LlmTruncatedOutputError } from "./llm/types.ts";
+import {
+  isAuthorizationError,
+  isAuthorizationFailure,
+  LlmTruncatedOutputError,
+} from "./llm/types.ts";
 import type {
   LuaRuntimeOptionsInput,
   StageInput,
@@ -186,6 +190,7 @@ async function runTurnLuaHook(
   };
 
   let luaCallOffset = 0;
+  let lastAuthError: unknown;
   const run = await executeLuaStage({
     stage: luaStage,
     stageIdentifier: luaStage.name ?? `conversation_rewrite_${hookSuffix}`,
@@ -230,20 +235,28 @@ async function runTurnLuaHook(
           },
         },
       });
-      const result = await input.textAgentFactory().run({
-        prompt: compiledContext.prompt,
-        systemPrompt: compiledContext.systemPrompt,
-        instructions: compiledContext.instructions,
-        messageHistory: compiledContext.messageHistory,
-        abortSignal: input.abortSignal,
-        coordinates: { turnIndex: input.turnIndex },
-        settings: {
-          ...input.completionOptions,
-          think: input.stage.reasoning ?? input.completionOptions?.think ??
-            false,
-          ...options,
-        },
-      });
+      let result;
+      try {
+        result = await input.textAgentFactory().run({
+          prompt: compiledContext.prompt,
+          systemPrompt: compiledContext.systemPrompt,
+          instructions: compiledContext.instructions,
+          messageHistory: compiledContext.messageHistory,
+          abortSignal: input.abortSignal,
+          coordinates: { turnIndex: input.turnIndex },
+          settings: {
+            ...input.completionOptions,
+            think: input.stage.reasoning ?? input.completionOptions?.think ??
+              false,
+            ...options,
+          },
+        });
+      } catch (error) {
+        if (isAuthorizationError(error)) {
+          lastAuthError = error;
+        }
+        throw error;
+      }
       input.onLlmRun(result.metadata);
       return {
         output: result.output,
@@ -262,6 +275,23 @@ async function runTurnLuaHook(
       throw isAbortError(run.cause)
         ? run.cause
         : toAbortError(input.abortSignal!);
+    }
+    const fatalAuthorization = Boolean(lastAuthError) ||
+      isAuthorizationError(run.cause) ||
+      isAuthorizationFailure(run.message);
+    if (fatalAuthorization) {
+      return {
+        ok: false,
+        warning: {
+          kind: "model_call_failed",
+          turnIndex: input.turnIndex,
+          message: lastAuthError instanceof Error
+            ? lastAuthError.message
+            : run.message,
+          fatalAuthorization: true,
+        },
+        infos: mappedInfos,
+      };
     }
     return {
       ok: false,
@@ -753,6 +783,9 @@ export async function rewriteConversationRecord(
     infos.push(...preprocessedTurn.infos);
     if (!preprocessedTurn.ok) {
       warnings.push(preprocessedTurn.warning);
+      if (preprocessedTurn.warning.fatalAuthorization) {
+        break;
+      }
       continue;
     }
 
@@ -1027,6 +1060,9 @@ export async function rewriteConversationRecord(
 
     if (finalWarning) {
       warnings.push(finalWarning);
+      if (finalWarning.fatalAuthorization) {
+        break;
+      }
     }
   }
 

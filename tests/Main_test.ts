@@ -4707,3 +4707,167 @@ stages:
     }
   },
 });
+
+Deno.test({
+  name:
+    "executeWorkflowFile stops eager and streaming record_transform on 401/403 inside Lua turn hooks without checkpointing failed records",
+  permissions: { read: true, write: true, net: true, env: true },
+  async fn() {
+    let mode: "eager_preprocess" | "stream_postprocess" = "eager_preprocess";
+    let callIndex = 0;
+    const server = startLocalServer(() => {
+      callIndex++;
+      if (mode === "eager_preprocess") {
+        return Response.json(
+          { error: { message: "Incorrect API key" } },
+          { status: 401 },
+        );
+      }
+      // Streaming mode:
+      // Call 1: rewrite record 0; Call 2: turnPostprocess record 0
+      // Call 3: rewrite record 1; Call 4: turnPostprocess record 1 (403 auth error)
+      if (callIndex === 4) {
+        return Response.json(
+          { error: { message: "Forbidden token" } },
+          { status: 403 },
+        );
+      }
+      return Response.json({
+        choices: [{ message: { content: `ok-${callIndex}` } }],
+      });
+    });
+
+    const workDir = await Deno.makeTempDir({
+      prefix: "datagen-hook-auth-",
+    });
+    const inputPath = `${workDir}/input.jsonl`;
+    const eagerPipelinePath = `${workDir}/eager-hook.pipeline.yaml`;
+    const streamPipelinePath = `${workDir}/stream-hook.pipeline.yaml`;
+
+    try {
+      await Deno.writeTextFile(
+        inputPath,
+        [
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q1" },
+              { from: "gpt", value: "A1" },
+            ],
+          }),
+          JSON.stringify({
+            conversations: [
+              { from: "human", value: "Q2" },
+              { from: "gpt", value: "A2" },
+            ],
+          }),
+        ].join("\n"),
+      );
+
+      await Deno.writeTextFile(
+        eagerPipelinePath,
+        `
+name: eager-hook-auth
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: eager
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turn
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles: [gpt]
+      turnPreprocess:
+        source: inline
+        code: |
+          local ctx = ...
+          local note = LLM.generate("check"):await()
+          local turn = Object.clone(ctx.turn)
+          turn.note = note
+          return turn
+`,
+      );
+
+      const eagerRun = await executeWorkflowFile({
+        pipelinePath: eagerPipelinePath,
+        overrides: {},
+      });
+      assertEquals(eagerRun.result.ok, false);
+      assertEquals(
+        eagerRun.result.failedStage?.error.kind,
+        "model_call_failed",
+      );
+      assertEquals(eagerRun.result.failedStage?.error.retryable, false);
+      assertEquals(callIndex, 1);
+
+      mode = "stream_postprocess";
+      callIndex = 0;
+      await Deno.writeTextFile(
+        streamPipelinePath,
+        `
+name: stream-hook-auth
+model: yaml-model
+endpoint: ${server.baseUrl}
+input:
+  path: ${inputPath.replace(/\\/g, "/")}
+  format: jsonl
+  readMode: stream
+outputDir: ${workDir.replace(/\\/g, "/")}
+stages:
+  - id: rewrite
+    mode: record_transform
+    instructions: Rewrite assistant turn
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles: [gpt]
+      turnPostprocess:
+        source: inline
+        code: |
+          local ctx = ...
+          local turn = Object.clone(ctx.turn)
+          turn.checked = LLM.generate("verify"):await()
+          return turn
+`,
+      );
+
+      const streamRun = await executeWorkflowFile({
+        pipelinePath: streamPipelinePath,
+        overrides: { checkpointEvery: 1 },
+      });
+      const report = JSON.parse(
+        await Deno.readTextFile(`${workDir}/stream-hook-auth.report.json`),
+      );
+      const checkpoint = JSON.parse(
+        await Deno.readTextFile(`${workDir}/stream-hook-auth.checkpoint.json`),
+      );
+      const outputLines = (
+        await Deno.readTextFile(`${workDir}/stream-hook-auth.jsonl`)
+      ).trim().split(/\r?\n/);
+
+      assertEquals(streamRun.result.ok, false);
+      assertEquals(
+        streamRun.result.failedStage?.error.kind,
+        "model_call_failed",
+      );
+      assertEquals(streamRun.result.failedStage?.error.retryable, false);
+      assertEquals(report.ok, false);
+      assertEquals(report.processedCount, 1);
+      assertEquals(checkpoint.nextRecordOffset, 1);
+      assertEquals(outputLines.length, 1);
+      assertStringIncludes(outputLines[0], "ok-1");
+    } finally {
+      await server.close();
+      await Deno.remove(workDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
