@@ -3,11 +3,11 @@
     "dev": "deno run --watch main.ts",
     "start": "deno run -A main.ts",
     "test": "deno test -A tests",
-    "test:live": "deno test -A --include-ignored tests/ChatSession.live_test.ts tests/KoboldLiveConversationRewrite_test.ts",
+    "test:live": "deno test -A tests/LlmExecutor.live_test.ts",
     "lint": "deno lint",
     "fmt": "deno fmt",
-    "build": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net --no-terminal -o ./DataGen.exe ./main.ts",
-    "build:linux": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net -o ./DataGen ./main.ts"
+    "build": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net --allow-sys=hostname --no-terminal -o ./DataGen.exe ./main.ts",
+    "build:linux": "deno compile --allow-read --allow-write --allow-ffi --allow-env --allow-net --allow-sys=hostname -o ./DataGen ./main.ts"
   },
   "lint": {
     "rules": {
@@ -18,12 +18,13 @@
     "@std/assert": "https://deno.land/std@0.203.0/assert/mod.ts",
     "@std/path": "https://deno.land/std@0.203.0/path/mod.ts",
     "@std/yaml": "jsr:@std/yaml@1.0.8",
-    "@ai-sdk/openai-compatible": "npm:@ai-sdk/openai-compatible@^2.0.33",
-    "ai-sdk-ollama": "npm:ai-sdk-ollama@^3.8.0",
-    "ai": "npm:ai@^6.0.112",
+    "@vibesjs/sdk": "jsr:@vibesjs/sdk@^1.0",
+    "@ai-sdk/openai-compatible": "npm:@ai-sdk/openai-compatible@^2.0.62",
+    "ollama-ai-provider-v2": "npm:ollama-ai-provider-v2@3.6.0",
+    "ai": "npm:ai@^6",
     "jsonrepair": "npm:jsonrepair@3.13.2",
-    "zod": "npm:zod@^4.3.6",
+    "zod": "npm:zod@^4",
     "nunjucks": "npm:nunjucks@^3.2.4",
-    "LuaBridge": "https://raw.githubusercontent.com/Therosin/WebLuaBridge/799bb405c57cb74ca5f3b8cf6084d32447d2aba9/mod.ts"
+    "LuaBridge": "https://raw.githubusercontent.com/Therosin/WebLuaBridge/a684a62ba6f4e13893a48263337a24ccaa629774/mod.ts"
   }
 }

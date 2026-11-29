@@ -1,4 +1,20 @@
-import { ChatSession, type CompletionSettings } from "./ChatSession.ts";
+import type { ModelMessage } from "ai";
+import {
+  CONVERSATION_REWRITE_INSTRUCTIONS,
+  CONVERSATION_REWRITE_SYSTEM,
+  ConversationRewriteAgent,
+} from "./llm/agents/conversation_rewrite_agent.ts";
+import {
+  TEXT_GENERATION_INSTRUCTIONS,
+  TEXT_GENERATION_SYSTEM,
+  type TextGenerationAgent,
+} from "./llm/agents/text_generation_agent.ts";
+import type {
+  CompletionSettings,
+  LlmRunMetadata,
+  LlmRunsByStage,
+} from "./llm/types.ts";
+import { LlmTruncatedOutputError } from "./llm/types.ts";
 import type {
   LuaRuntimeOptionsInput,
   StageInput,
@@ -7,6 +23,10 @@ import { getValueAtPath } from "./ObjectPath.ts";
 import { executeLuaStage } from "./LuaStageRuntime.ts";
 import { validateStageValue, type ValidationIssue } from "./StageValidator.ts";
 import { buildRetryFeedbackAppendix } from "./RetryFeedback.ts";
+import {
+  compileLlmContext,
+  prepareStageExamples,
+} from "./llm/context_compiler.ts";
 
 export interface ConversationRewriteWarning {
   kind:
@@ -18,6 +38,7 @@ export interface ConversationRewriteWarning {
     | "turn_postprocess_failed"
     | "invalid_turn_postprocess_output"
     | "model_call_failed"
+    | "model_output_truncated"
     | "empty_output"
     | "validator_mismatch"
     | `validator_mismatch.${ValidationIssue["kind"]}`;
@@ -52,6 +73,7 @@ export interface ConversationRewriteResult {
   warnings: ConversationRewriteWarning[];
   infos: ConversationRewriteInfo[];
   traces: ConversationRewriteTrace[];
+  llmRuns: LlmRunMetadata[];
 }
 
 function evaluateTurnWhen(
@@ -94,7 +116,8 @@ async function preprocessTurn(
     priorTurns: unknown[];
     stage: StageInput;
     transform: NonNullable<StageInput["transform"]>;
-    sessionFactory: () => ChatSession;
+    textAgentFactory: () => TextGenerationAgent | ConversationRewriteAgent;
+    onLlmRun: (metadata: LlmRunMetadata) => void;
     completionOptions?: CompletionSettings;
     workflowPath?: string;
     pipelineRuntime?: LuaRuntimeOptionsInput;
@@ -154,12 +177,43 @@ async function preprocessTurn(
       },
     },
     llmRequest: async (prompt, options) => {
-      const session = input.sessionFactory();
-      return await session.send(prompt, {
-        ...input.completionOptions,
-        think: input.stage.reasoning ?? input.completionOptions?.think ?? false,
-        ...options,
+      const compiledContext = await compileLlmContext({
+        stage: input.stage,
+        agentSystem: TEXT_GENERATION_SYSTEM,
+        agentInstructions: TEXT_GENERATION_INSTRUCTIONS,
+        input: prompt,
+        inputText: prompt,
+        templateContext: {
+          initialContext: input.initialContext,
+          priorStageOutputs: Object.entries(input.outputsByStage ?? {}).map(
+            ([stageIdentifier, output]) => ({ stageIdentifier, output }),
+          ),
+          pipelineInputRecords: input.pipelineInputRecords,
+          stage: {
+            identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
+              "conversation_rewrite_turn_preprocess",
+            index: -1,
+          },
+        },
       });
+      const result = await input.textAgentFactory().run({
+        prompt: compiledContext.prompt,
+        systemPrompt: compiledContext.systemPrompt,
+        instructions: compiledContext.instructions,
+        messageHistory: compiledContext.messageHistory,
+        coordinates: { turnIndex: input.turnIndex },
+        settings: {
+          ...input.completionOptions,
+          think: input.stage.reasoning ?? input.completionOptions?.think ??
+            false,
+          ...options,
+        },
+      });
+      input.onLlmRun(result.metadata);
+      return {
+        output: result.output,
+        commit: () => {},
+      };
     },
   });
 
@@ -214,7 +268,8 @@ async function postprocessTurn(
     priorTurns: unknown[];
     stage: StageInput;
     transform: NonNullable<StageInput["transform"]>;
-    sessionFactory: () => ChatSession;
+    textAgentFactory: () => TextGenerationAgent | ConversationRewriteAgent;
+    onLlmRun: (metadata: LlmRunMetadata) => void;
     completionOptions?: CompletionSettings;
     workflowPath?: string;
     pipelineRuntime?: LuaRuntimeOptionsInput;
@@ -274,12 +329,43 @@ async function postprocessTurn(
       },
     },
     llmRequest: async (prompt, options) => {
-      const session = input.sessionFactory();
-      return await session.send(prompt, {
-        ...input.completionOptions,
-        think: input.stage.reasoning ?? input.completionOptions?.think ?? false,
-        ...options,
+      const compiledContext = await compileLlmContext({
+        stage: input.stage,
+        agentSystem: TEXT_GENERATION_SYSTEM,
+        agentInstructions: TEXT_GENERATION_INSTRUCTIONS,
+        input: prompt,
+        inputText: prompt,
+        templateContext: {
+          initialContext: input.initialContext,
+          priorStageOutputs: Object.entries(input.outputsByStage ?? {}).map(
+            ([stageIdentifier, output]) => ({ stageIdentifier, output }),
+          ),
+          pipelineInputRecords: input.pipelineInputRecords,
+          stage: {
+            identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
+              "conversation_rewrite_turn_postprocess",
+            index: -1,
+          },
+        },
       });
+      const result = await input.textAgentFactory().run({
+        prompt: compiledContext.prompt,
+        systemPrompt: compiledContext.systemPrompt,
+        instructions: compiledContext.instructions,
+        messageHistory: compiledContext.messageHistory,
+        coordinates: { turnIndex: input.turnIndex },
+        settings: {
+          ...input.completionOptions,
+          think: input.stage.reasoning ?? input.completionOptions?.think ??
+            false,
+          ...options,
+        },
+      });
+      input.onLlmRun(result.metadata);
+      return {
+        output: result.output,
+        commit: () => {},
+      };
     },
   });
 
@@ -357,19 +443,9 @@ function resolveMaxAttempts(stage: StageInput): number {
 function isRewriteRetryEligible(
   kind: ConversationRewriteWarning["kind"],
 ): boolean {
-  return kind === "empty_output" || kind === "validator_mismatch" ||
+  return kind === "model_output_truncated" || kind === "empty_output" ||
+    kind === "validator_mismatch" ||
     kind.startsWith("validator_mismatch.");
-}
-
-function toBulletList(values: string[]): string {
-  return values.map((value) => `- ${value}`).join("\n");
-}
-
-function formatExampleValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  return JSON.stringify(value, null, 2);
 }
 
 function formatConversationTurn(
@@ -383,28 +459,28 @@ function formatConversationTurn(
     !Array.isArray(turn)
   ) {
     const turnRecord = turn as Record<string, unknown>;
-    const role = turnRecord[transform.roleField];
     const content = turnRecord[transform.contentField];
-    if (typeof role === "string" && typeof content === "string") {
-      return `[${role}]: ${content}`;
-    }
+    if (typeof content === "string") return content;
   }
   return JSON.stringify(turn, null, 2);
 }
 
-function formatConversationTurns(
-  turns: unknown[],
-  transform?: NonNullable<StageInput["transform"]>,
-): string {
-  if (turns.length === 0) return "(none)";
-  return turns.map((turn, index) =>
-    `Turn ${index + 1}:\n${formatConversationTurn(turn, transform)}`
-  ).join("\n\n");
+const TARGET_TURN_OPEN = "<target_turn>";
+const TARGET_TURN_CLOSE = "</target_turn>";
+
+function stripTargetTurnTags(text: string): string {
+  return text
+    .replaceAll(`\n${TARGET_TURN_OPEN}`, "")
+    .replaceAll(`${TARGET_TURN_OPEN}\n`, "")
+    .replaceAll(`\n${TARGET_TURN_CLOSE}`, "")
+    .replaceAll(`${TARGET_TURN_CLOSE}\n`, "")
+    .replaceAll(TARGET_TURN_OPEN, "")
+    .replaceAll(TARGET_TURN_CLOSE, "")
+    .trim();
 }
 
 function mapConversationRoleToChatRole(
   role: string,
-  transform: NonNullable<StageInput["transform"]>,
 ): "user" | "assistant" | "system" {
   const normalized = role.trim().toLowerCase();
   if (normalized === "system") return "system";
@@ -412,117 +488,53 @@ function mapConversationRoleToChatRole(
     normalized === "assistant" ||
     normalized === "gpt" ||
     normalized === "model" ||
-    normalized === "bot" ||
-    transform.targetRoles.includes(role)
+    normalized === "bot"
   ) {
     return "assistant";
   }
   return "user";
 }
 
-function addPriorConversationTurnsToSession(
-  session: ChatSession,
+function buildPriorConversationMessages(
   turns: unknown[],
   transform: NonNullable<StageInput["transform"]>,
-) {
+): ModelMessage[] {
+  // Windowing is applied centrally by compileLlmContext, which bounds whatever
+  // history a call actually sends. This only maps dataset turns into roles.
+  const messages: ModelMessage[] = [];
   for (const turn of turns) {
     if (!turn || typeof turn !== "object" || Array.isArray(turn)) continue;
     const turnRecord = turn as Record<string, unknown>;
     const role = turnRecord[transform.roleField];
     const content = turnRecord[transform.contentField];
     if (typeof role !== "string" || typeof content !== "string") continue;
-    session.add(mapConversationRoleToChatRole(role, transform), content);
+    messages.push({
+      role: mapConversationRoleToChatRole(role),
+      content,
+    });
   }
-}
-
-function buildExamplesText(examples: NonNullable<StageInput["examples"]>) {
-  return examples.map((example, index) => {
-    const input = formatExampleValue(example.input);
-    const output = formatExampleValue(example.output);
-    return [`Example ${index + 1}:`, `Input:\n${input}`, `Output:\n${output}`]
-      .join("\n");
-  }).join("\n\n");
-}
-
-function buildConversationRewriteSystemMessage(stage: StageInput): string {
-  const sections: string[] = [];
-
-  if (stage.system?.trim()) {
-    sections.push(stage.system.trim());
-  }
-
-  if (stage.rules?.include?.length) {
-    sections.push(`Rules (include):\n${toBulletList(stage.rules.include)}`);
-  }
-
-  if (stage.rules?.exclude?.length) {
-    sections.push(`Rules (exclude):\n${toBulletList(stage.rules.exclude)}`);
-  }
-
-  if (stage.examples?.length) {
-    sections.push(`Examples:\n${buildExamplesText(stage.examples)}`);
-  }
-
-  sections.push(
-    [
-      "Rewrite Output Rules:",
-      "- The prior conversation is provided as chat messages before the final rewrite instruction.",
-      "- Rewrite only the target turn provided in the final rewrite instruction.",
-      "- Return only the full rewritten target turn text.",
-      "- Do not wrap the response in markdown or code fences.",
-      "- Do not include any text before or after the rewritten turn.",
-      "- Preserve the target turn content while applying the requested rewrite.",
-    ].join("\n"),
-  );
-
-  return sections.join("\n\n");
-}
-
-function buildConversationRewriteInstructionPrompt(
-  stage: StageInput,
-  currentTargetTurn: unknown | undefined,
-  transform: NonNullable<StageInput["transform"]>,
-  promptFeedbackAppendix?: string,
-): string {
-  const sections: string[] = [];
-
-  if (stage.history?.trim()) {
-    sections.push(`History:\n${stage.history.trim()}`);
-  }
-
-  if (promptFeedbackAppendix?.trim()) {
-    sections.push(promptFeedbackAppendix.trim());
-  }
-
-  sections.push(`Rewrite Task:\n${stage.instructions.trim()}`);
-
-  if (currentTargetTurn !== undefined) {
-    sections.push(
-      `Current Target Turn:\n${
-        formatConversationTurn(currentTargetTurn, transform)
-      }`,
-    );
-  }
-
-  return sections.join("\n\n");
+  return messages;
 }
 
 function buildConversationRewriteMessageSnapshot(
-  systemMessage: string | undefined,
-  priorTurns: unknown[],
+  systemPrompt: string | undefined,
+  instructions: string | undefined,
+  messageHistory: ModelMessage[] | undefined,
   finalPrompt: string,
-  transform: NonNullable<StageInput["transform"]>,
 ): string {
   const sections: string[] = [];
-  if (systemMessage?.trim()) {
-    sections.push(`System Message:\n${systemMessage.trim()}`);
+  if (systemPrompt?.trim()) {
+    sections.push(`System Prompt:\n${systemPrompt.trim()}`);
   }
-  sections.push(
-    `Prior Conversation Chat Messages:\n${
-      formatConversationTurns(priorTurns, transform)
-    }`,
-  );
-  sections.push(`Final Rewrite Instruction Message:\n${finalPrompt}`);
+  if (instructions?.trim()) {
+    sections.push(`Instructions:\n${instructions.trim()}`);
+  }
+  if (messageHistory?.length) {
+    sections.push(
+      `History Messages:\n${JSON.stringify(messageHistory, null, 2)}`,
+    );
+  }
+  sections.push(`Final User Message:\n${finalPrompt}`);
   return sections.join("\n\n");
 }
 
@@ -555,70 +567,10 @@ function normalizeRewriteOutput(rawModelOutput: string): string {
   return trimmed;
 }
 
-export function buildConversationRewritePrompt(
-  stage: StageInput,
-  priorTurns: unknown[],
-  currentTargetTurn?: unknown,
-  promptFeedbackAppendix?: string,
-): string {
-  const sections: string[] = [];
-  const transform = stage.transform?.kind === "conversation_rewrite"
-    ? stage.transform
-    : undefined;
-
-  sections.push(
-    `Prior Conversation Turns:\n${
-      formatConversationTurns(priorTurns, transform)
-    }`,
-  );
-
-  if (stage.rules?.include?.length) {
-    sections.push(`Rules (include):\n${toBulletList(stage.rules.include)}`);
-  }
-
-  if (stage.rules?.exclude?.length) {
-    sections.push(`Rules (exclude):\n${toBulletList(stage.rules.exclude)}`);
-  }
-
-  if (stage.history?.trim()) {
-    sections.push(`History:\n${stage.history.trim()}`);
-  }
-
-  if (stage.examples?.length) {
-    sections.push(`Examples:\n${buildExamplesText(stage.examples)}`);
-  }
-
-  sections.push(`Rewrite Task:\n${stage.instructions.trim()}`);
-
-  if (promptFeedbackAppendix?.trim()) {
-    sections.push(promptFeedbackAppendix.trim());
-  }
-
-  sections.push(
-    [
-      "Rewrite Output Rules:",
-      "- Return only the full rewritten target turn text.",
-      "- Do not wrap the response in markdown or code fences.",
-      "- Do not include any text before or after the rewritten turn.",
-      "- Preserve the target turn content while applying the requested rewrite.",
-    ].join("\n"),
-  );
-
-  if (currentTargetTurn !== undefined) {
-    sections.push(
-      `Current Target Turn:\n${
-        formatConversationTurn(currentTargetTurn, transform)
-      }`,
-    );
-  }
-
-  return sections.join("\n\n");
-}
-
 async function rewriteTurnOnce(
   input: {
     stage: StageInput;
-    sessionFactory: () => ChatSession;
+    agentFactory: () => ConversationRewriteAgent;
     completionOptions?: CompletionSettings;
     priorTurns: unknown[];
     currentTurn: unknown;
@@ -627,54 +579,103 @@ async function rewriteTurnOnce(
     promptFeedbackAppendix?: string;
     attempt: number;
     maxAttempts: number;
+    recordIndex?: number;
+    streamModelCalls: boolean;
+    onToken: (token: string) => void;
+    initialContext?: unknown;
+    outputsByStage?: Record<string, unknown>;
+    pipelineInputRecords?: unknown[];
+    llmRunsByStage?: LlmRunsByStage;
   },
 ): Promise<
   | {
     ok: true;
     rewrittenContent: string;
     trace: ConversationRewriteTrace;
+    metadata: LlmRunMetadata;
   }
   | {
     ok: false;
     retryable: boolean;
     warning: ConversationRewriteWarning;
     trace: ConversationRewriteTrace;
+    metadata?: LlmRunMetadata;
   }
 > {
-  const session = input.sessionFactory();
-  session.setSystemMessage(buildConversationRewriteSystemMessage(input.stage));
-  addPriorConversationTurnsToSession(
-    session,
-    input.priorTurns,
-    input.transform,
-  );
-  const prompt = buildConversationRewriteInstructionPrompt(
-    input.stage,
+  const agent = input.agentFactory();
+  const includedCurrentTurn =
     input.transform.includeOriginalTargetTurn === false
       ? undefined
-      : input.currentTurn,
-    input.transform,
-    input.promptFeedbackAppendix,
-  );
+      : input.currentTurn;
+  const compiledContext = await compileLlmContext({
+    stage: input.stage,
+    agentSystem: CONVERSATION_REWRITE_SYSTEM,
+    agentInstructions: CONVERSATION_REWRITE_INSTRUCTIONS,
+    input: includedCurrentTurn,
+    inputText: includedCurrentTurn === undefined
+      ? ""
+      : formatConversationTurn(includedCurrentTurn, input.transform),
+    targetTurn: true,
+    exampleOffset: input.turnIndex,
+    hint: input.promptFeedbackAppendix,
+    sourceHistory: buildPriorConversationMessages(
+      input.priorTurns,
+      input.transform,
+    ),
+    priorTurns: input.transform.priorTurns,
+    currentTurn: includedCurrentTurn,
+    templateContext: {
+      initialContext: input.initialContext,
+      priorStageOutputs: Object.entries(input.outputsByStage ?? {}).map((
+        [stageIdentifier, output],
+      ) => ({ stageIdentifier, output })),
+      pipelineInputRecords: input.pipelineInputRecords,
+      llmRunsByStage: input.llmRunsByStage,
+      stage: {
+        identifier: input.stage.id?.trim() || input.stage.name?.trim() ||
+          "conversation_rewrite",
+        index: -1,
+      },
+    },
+  });
   const promptSnapshot = buildConversationRewriteMessageSnapshot(
-    input.stage.system,
-    input.priorTurns,
-    prompt,
-    input.transform,
+    compiledContext.systemPrompt,
+    compiledContext.instructions,
+    compiledContext.messageHistory,
+    compiledContext.prompt,
   );
 
   let rawModelOutput = "";
+  let metadata: LlmRunMetadata | undefined;
   try {
-    rawModelOutput = await session.send(prompt, {
-      ...input.completionOptions,
-      think: input.stage.reasoning ?? input.completionOptions?.think ?? false,
-    });
+    const agentInput = {
+      prompt: compiledContext.prompt,
+      systemPrompt: compiledContext.systemPrompt,
+      instructions: compiledContext.instructions,
+      messageHistory: compiledContext.messageHistory,
+      settings: {
+        ...input.completionOptions,
+        think: input.stage.reasoning ?? input.completionOptions?.think ?? false,
+      },
+      coordinates: {
+        attempt: input.attempt,
+        recordIndex: input.recordIndex,
+        turnIndex: input.turnIndex,
+      },
+    };
+    const result = input.streamModelCalls
+      ? await agent.stream(agentInput, input.onToken)
+      : await agent.run(agentInput);
+    rawModelOutput = result.output;
+    metadata = result.metadata;
   } catch (error) {
+    const truncated = error instanceof LlmTruncatedOutputError;
+    if (truncated) metadata = error.metadata;
     return {
       ok: false,
-      retryable: false,
+      retryable: truncated,
       warning: {
-        kind: "model_call_failed",
+        kind: truncated ? "model_output_truncated" : "model_call_failed",
         turnIndex: input.turnIndex,
         attempt: input.attempt,
         maxAttempts: input.maxAttempts,
@@ -685,13 +686,17 @@ async function rewriteTurnOnce(
         attempt: input.attempt,
         maxAttempts: input.maxAttempts,
         promptSnapshot,
-        failureKind: "model_call_failed",
+        rawModelOutput: truncated ? error.rawOutput : undefined,
+        failureKind: truncated ? "model_output_truncated" : "model_call_failed",
         success: false,
       },
+      metadata,
     };
   }
 
-  const rewrittenContent = normalizeRewriteOutput(rawModelOutput);
+  const rewrittenContent = stripTargetTurnTags(
+    normalizeRewriteOutput(rawModelOutput),
+  );
   if (rewrittenContent.length === 0) {
     return {
       ok: false,
@@ -712,12 +717,14 @@ async function rewriteTurnOnce(
         failureKind: "empty_output",
         success: false,
       },
+      metadata,
     };
   }
 
   return {
     ok: true,
     rewrittenContent,
+    metadata: metadata as LlmRunMetadata,
     trace: {
       turnIndex: input.turnIndex,
       attempt: input.attempt,
@@ -732,20 +739,28 @@ async function rewriteTurnOnce(
 export async function rewriteConversationRecord(
   record: unknown,
   stage: StageInput,
-  sessionFactory: () => ChatSession,
+  agentFactory: () => ConversationRewriteAgent,
   completionOptions?: CompletionSettings,
   workflowPath?: string,
   pipelineRuntime?: LuaRuntimeOptionsInput,
   initialContext?: unknown,
   outputsByStage?: Record<string, unknown>,
   pipelineInputRecords?: unknown[],
+  recordIndex?: number,
+  streamModelCalls = false,
+  onToken: (token: string) => void = () => {},
+  llmRunsByStage?: LlmRunsByStage,
+  textAgentFactory?: () => TextGenerationAgent,
 ): Promise<ConversationRewriteResult> {
+  stage = prepareStageExamples(stage);
   const transformedRecord = structuredClone(record);
   const warnings: ConversationRewriteWarning[] = [];
   const infos: ConversationRewriteInfo[] = [];
   const traces: ConversationRewriteTrace[] = [];
+  const llmRuns: LlmRunMetadata[] = [];
   const transform = stage.transform;
   const maxAttempts = resolveMaxAttempts(stage);
+  const resolvedTextAgentFactory = textAgentFactory ?? agentFactory;
 
   if (!transform || transform.kind !== "conversation_rewrite") {
     throw new Error("conversation_rewrite transform config is required");
@@ -762,7 +777,7 @@ export async function rewriteConversationRecord(
       kind: "missing_conversations_path",
       message: error instanceof Error ? error.message : String(error),
     });
-    return { record: transformedRecord, warnings, infos, traces };
+    return { record: transformedRecord, warnings, infos, traces, llmRuns };
   }
 
   if (!Array.isArray(conversationsValue)) {
@@ -771,7 +786,7 @@ export async function rewriteConversationRecord(
       message:
         `Path '${transform.conversationsPath}' must resolve to an array of turns`,
     });
-    return { record: transformedRecord, warnings, infos, traces };
+    return { record: transformedRecord, warnings, infos, traces, llmRuns };
   }
 
   const turns = conversationsValue as unknown[];
@@ -825,7 +840,9 @@ export async function rewriteConversationRecord(
       priorTurns: turns.slice(0, turnIndex),
       stage,
       transform,
-      sessionFactory,
+      textAgentFactory: resolvedTextAgentFactory,
+      onLlmRun: (metadata) =>
+        llmRuns.push({ ...metadata, recordIndex, turnIndex }),
       completionOptions,
       workflowPath,
       pipelineRuntime,
@@ -879,7 +896,7 @@ export async function rewriteConversationRecord(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const attemptResult = await rewriteTurnOnce({
         stage,
-        sessionFactory,
+        agentFactory,
         completionOptions,
         priorTurns: turns.slice(0, turnIndex),
         currentTurn: currentTargetTurn,
@@ -888,7 +905,15 @@ export async function rewriteConversationRecord(
         promptFeedbackAppendix: feedbackAppendix,
         attempt,
         maxAttempts,
+        recordIndex,
+        streamModelCalls,
+        onToken,
+        initialContext,
+        outputsByStage,
+        pipelineInputRecords,
+        llmRunsByStage,
       });
+      if (attemptResult.metadata) llmRuns.push(attemptResult.metadata);
       if (attemptResult.ok) {
         const postprocessInputTurn = {
           ...currentTargetTurn,
@@ -901,7 +926,9 @@ export async function rewriteConversationRecord(
           priorTurns: turns.slice(0, turnIndex),
           stage,
           transform,
-          sessionFactory,
+          textAgentFactory: resolvedTextAgentFactory,
+          onLlmRun: (metadata) =>
+            llmRuns.push({ ...metadata, recordIndex, turnIndex }),
           completionOptions,
           workflowPath,
           pipelineRuntime,
@@ -1066,7 +1093,9 @@ export async function rewriteConversationRecord(
       feedbackAppendix = buildRetryFeedbackAppendix({
         attempt,
         maxAttempts,
-        failureKind: attemptResult.warning.kind === "empty_output"
+        failureKind: attemptResult.warning.kind === "model_output_truncated"
+          ? "model_output_truncated"
+          : attemptResult.warning.kind === "empty_output"
           ? "empty_output"
           : "validator_mismatch",
         reason: attemptResult.warning.message,
@@ -1086,5 +1115,6 @@ export async function rewriteConversationRecord(
     warnings,
     infos,
     traces,
+    llmRuns,
   };
 }

@@ -1,31 +1,39 @@
 # ConversationRewrite — Record Rewrite Engine
 
-**File:** `lib/ConversationRewrite.ts` (1,081 lines)
+**File:** `lib/ConversationRewrite.ts`
 
 ## Overview
 
-Record-by-record rewrite engine that processes each record in a dataset through an LLM with retry and validation loops. Used for tasks like dataset augmentation, reformatting, and quality improvement.
+Rewrites selected turns inside conversation-shaped records while preserving the
+record structure. It supports per-turn preprocessing/postprocessing, streaming,
+Datagen-owned validation and retries, warnings, and LLM run metadata.
 
-## Key Functions
+## Prompt behavior
 
-| Function | Purpose |
-|---|---|
-| `run(dataset, opts)` | Main entry — iterates records, applies rewrite per record |
-| `rewriteRecord(record, context)` | Single record rewrite with retry loop |
-| `validateOutput(original, rewritten)` | Checks rewritten output meets quality criteria |
+For each target turn:
 
-## Retry Logic
-- Configurable max retries per record
-- Exponential backoff between retries
-- Partial output handling — salvages valid portions of failed attempts
+- Datagen's rewrite contract is the Agent `systemPrompt`
+- `stage.system` and `stage.examples` become Agent instructions
+- all actual preceding dataset turns are passed as separate role-bearing
+  messages
+- `context`, rules, retry feedback, and `stage.instructions` precede the current
+  target in the final user message
+- the current target is the last content in the default prompt
 
-## Known Issues
-- 3 empty `catch {}` blocks — context setting failures silently lost
-- Single monolithic execution path at 1,081 lines
-- No streaming output — all records must complete before results available
-- Retry feedback (`RetryFeedback.ts`) swallows parsing errors
+Earlier rewritten turns are present because they are now part of the source
+record, not because the Agent retains generated history. `includeHistory` is
+therefore invalid for `conversation_rewrite`.
+
+## Failure behavior
+
+Datagen owns retry eligibility and feedback. Failed model, empty-output,
+postprocessing, and validation attempts do not mutate later source turns.
+Non-fatal turn failures preserve the original target and produce warnings;
+authorization failures stop the stage.
 
 ## Dependencies
-- `WorkflowRuntime` for checkpoint integration
-- `ChatSession` for LLM calls
-- `RetryFeedback` for retry signal parsing
+
+- `ConversationRewriteAgent` for text and streaming execution
+- `context_compiler.ts` for semantic prompt/message construction
+- `LuaStageRuntime` for optional turn preprocessing and postprocessing
+- `StageValidator` and `RetryFeedback` for acceptance and correction feedback

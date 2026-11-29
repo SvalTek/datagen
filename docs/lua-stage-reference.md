@@ -23,7 +23,6 @@ stages:
         return { ok = true, stage = ctx.stageIdentifier }
       runtime:
         functionTimeoutMs: 1000
-        openStandardLibs: false
         injectObjects: true
         enableProxy: true
         traceAllocations: false
@@ -52,17 +51,15 @@ location unless already absolute.
 Optional runtime overrides:
 
 - `functionTimeoutMs` non-negative integer
-- `openStandardLibs` boolean
 - `injectObjects` boolean
 - `enableProxy` boolean
 - `traceAllocations` boolean
 
-## Defaults (Safe-by-Default)
+## Defaults
 
 When runtime values are omitted, Datagen uses:
 
 - `functionTimeoutMs: 1000`
-- `openStandardLibs: false`
 - `injectObjects: true`
 - `enableProxy: true`
 - `traceAllocations: false`
@@ -74,7 +71,6 @@ You can define workflow-wide Lua runtime defaults once at the top level:
 ```yaml
 luaRuntime:
   functionTimeoutMs: 2000
-  openStandardLibs: true
   injectObjects: true
   enableProxy: true
   traceAllocations: false
@@ -98,6 +94,7 @@ local ctx = ...
 
 - `initialContext`
 - `outputsByStage`
+- `llmRunsByStage`
 - `stageInput`
 - `stageIdentifier`
 - `stageIndex`
@@ -119,6 +116,9 @@ Context field details:
 - `outputsByStage`
   - object keyed by stage key (`id` or fallback key)
   - contains already executed stage outputs only
+- `llmRunsByStage`
+  - ordered Vibes-backed model call metadata keyed by stage
+  - each entry exposes `runs`, aggregate `totals`, and optional `last`
 - `stageInput`
   - resolved by `input.source` / stage defaults
   - may be `nil`
@@ -142,106 +142,110 @@ Context field details:
 
 Datagen injects:
 
-- global table `Datagen`
-- global table `LLM`
+- `Stage`, `Diagnostics`, `Check`, `Object`, `List`, `Json`, `Text`, `Regex`,
+  `Prompt`, and `LLM` namespace tables
+
+Namespace tables reject replacement of their helpers. Calls use dot syntax
+(`Text.upper(value)`), not colon syntax. `LLM.*` and `Prompt.render` return
+promises: resolve them with `:await()` before using the value.
 
 Current guaranteed bindings:
 
-- `Datagen.emitWarning(kind, message)`
+- `Diagnostics.warning(kind, message)`
   - `kind`: non-empty string
   - `message`: any value, converted to string
   - effect: emits a non-fatal stage warning into run report + warning console
     mode
   - return value: none
-- `Datagen.emitInfo(kind, message)`
+- `Diagnostics.info(kind, message)`
   - `kind`: non-empty string
   - `message`: any value, converted to string
   - effect: emits a non-warning informational event into the Lua stage
     trace/report and summary-oriented console modes
   - return value: none
-- `Datagen.emitMetric(name, value)`
+- `Diagnostics.metric(name, value)`
   - records a numeric metric on the current Lua stage trace
   - `value` must be a finite number
-- `Datagen.emitNote(kind, value)`
+- `Diagnostics.note(kind, value)`
   - records a JSON-serializable note payload on the current Lua stage trace
-- `Datagen.emitDebug(label, value)`
+- `Diagnostics.debug(label, value)`
   - records a JSON-serializable debug payload on the current Lua stage trace
-- `Datagen.stageInput()`, `Datagen.initialContext()`, `Datagen.output(stageId)`,
-  `Datagen.outputs()`, `Datagen.stageInfo()`
+- `Stage.input()`, `Stage.initialContext()`, `Stage.output(stageId)`,
+  `Stage.outputs()`, `Stage.info()`
   - convenience accessors over the current runtime context
-- `Datagen.assert(condition, message)`, `Datagen.fail(message)`,
-  `Datagen.require(value, message?)`,
-  `Datagen.requirePath(root, path, message?)`,
-  `Datagen.requireType(value, expectedType, message?)`
+- `Check.assert(condition, message)`, `Check.fail(message)`,
+  `Check.require(value, message?)`, `Check.requirePath(root, path, message?)`,
+  `Check.requireType(value, expectedType, message?)`
   - assertion helpers for failing fast with explicit Lua-stage errors
-- `Datagen.get(root, path, defaultValue?)`
+- `Object.get(root, path, defaultValue?)`
   - safe dot-path lookup (`a.b.c`)
   - returns `defaultValue` when path is missing
-- `Datagen.getOrThrow(root, path, message?)`
+- `Object.getOrThrow(root, path, message?)`
   - path lookup that throws when the path is missing
-- `Datagen.has(root, path)`
+- `Object.has(root, path)`
   - returns `true` when path exists, otherwise `false`
-- `Datagen.set(root, path, value)`
+- `Object.set(root, path, value)`
   - immutable update (returns cloned object with updated path)
   - path must already exist
-- `Datagen.setOrCreate(root, path, value)`
+- `Object.setOrCreate(root, path, value)`
   - immutable update that creates missing object-path segments
-- `Datagen.delete(root, path)`
+- `Object.delete(root, path)`
   - immutable delete helper for object paths
-- `Datagen.merge(a, b)`, `Datagen.pick(root, paths)`,
-  `Datagen.omit(root, paths)`
+- `Object.merge(a, b)`, `Object.pick(root, paths)`, `Object.omit(root, paths)`
   - object shaping helpers
-- `Datagen.clone(value)`
+- `Object.clone(value)`
   - deep clone utility
-- `Datagen.map`, `Datagen.filter`, `Datagen.reduce`, `Datagen.find`,
-  `Datagen.flatMap`, `Datagen.groupBy`, `Datagen.indexBy`, `Datagen.pluck`,
-  `Datagen.unique`, `Datagen.compact`, `Datagen.countBy`
+- `List.map`, `List.filter`, `List.reduce`, `List.find`, `List.flatMap`,
+  `List.groupBy`, `List.indexBy`, `List.pluck`, `List.unique`, `List.compact`,
+  `List.countBy`
   - collection helpers for array-like Lua tables
   - `groupBy` returns `{ [key]: array }`
   - `indexBy` returns `{ [key]: item }` and duplicate keys are last-write-wins
-- `Datagen.toJson(value)`
+- `Json.encode(value)`
   - JSON stringify utility
-- `Datagen.prettyJson(value)`
+- `Json.pretty(value)`
   - pretty-printed JSON stringify utility
-- `Datagen.toJsonl(list)`, `Datagen.fromJsonl(text)`
+- `Json.encodeLines(list)`, `Json.decodeLines(text)`
   - JSONL encode/decode helpers
-- `Datagen.fromJson(text, defaultValue?)`
+- `Json.decode(text, defaultValue?)`
   - JSON parse utility with fallback when parse fails
-- `Datagen.trim(value)`, `Datagen.lower(value)`, `Datagen.upper(value)`,
-  `Datagen.slug(value)`, `Datagen.isBlank(value)`,
-  `Datagen.normalizeWhitespace(value)`, `Datagen.split(value, sep)`,
-  `Datagen.join(list, sep)`, `Datagen.startsWith(value, prefix)`,
-  `Datagen.endsWith(value, suffix)`, `Datagen.contains(value, needle)`,
-  `Datagen.truncate(value, maxLen, suffix?)`
+- `Text.trim(value)`, `Text.lower(value)`, `Text.upper(value)`,
+  `Text.slug(value)`, `Text.isBlank(value)`, `Text.normalizeWhitespace(value)`,
+  `Text.split(value, sep)`, `Text.join(list, sep)`,
+  `Text.startsWith(value, prefix)`, `Text.endsWith(value, suffix)`,
+  `Text.contains(value, needle)`, `Text.truncate(value, maxLen, suffix?)`
   - common string normalization helpers
-- `Datagen.regexTest(value, pattern, flags?)`
+- `Regex.test(value, pattern, flags?)`
   - returns true when JavaScript `RegExp(pattern, flags)` matches
-- `Datagen.regexMatch(value, pattern, flags?)`
+- `Regex.match(value, pattern, flags?)`
   - returns the first match or `nil`
   - match shape: `{ value, index, captures, groups }`
   - `index` is 1-based for Lua ergonomics
-- `Datagen.regexMatches(value, pattern, flags?)`
+- `Regex.matches(value, pattern, flags?)`
   - returns all matches; the global flag is applied automatically
-- `Datagen.regexReplace(value, pattern, replacement, flags?)`
+- `Regex.replace(value, pattern, replacement, flags?)`
   - replaces all matches; the global flag is applied automatically
-- `Datagen.regexSplit(value, pattern, flags?)`
+- `Regex.split(value, pattern, flags?)`
   - splits text using a JavaScript regex
   - `flags` uses JavaScript regex flags such as `i`, `m`, `s`, and `u`
-- `Datagen.textTemplate(template, args?, ...positional)`
+- `Prompt.render(template, args?, ...positional):await()`
   - templating helper with placeholders:
     - named placeholders: `{name}`
     - spread positional placeholder: `${...}`
     - indexed positional placeholders: `$1`, `$2`, ...
   - unknown named placeholders remain unchanged
-- `Datagen.bullets(list)`, `Datagen.numbered(list)`,
-  `Datagen.codeFence(text, lang?)`, `Datagen.prompt(parts)`
+  - argument values may be promises or functions; functions receive the other
+    named arguments and positional values
+- `Prompt.bullets(list)`, `Prompt.numbered(list)`,
+  `Prompt.codeFence(text, lang?)`, `Prompt.join(parts)`
   - prompt and formatting helpers
-  - `Datagen.prompt(parts)` joins non-empty parts with blank lines
-- `LLM.generate(prompt, options?)`
-  - calls the current workflow stage model settings and returns raw text
-  - each call is isolated from previous Lua `LLM.*` calls; include previous
-    outputs in prompt text explicitly when the model should see them
-  - Lua receives the resolved string directly (no manual promise handling)
+  - `Prompt.join(parts)` joins non-empty parts with blank lines
+- `LLM.generate(prompt, options?):await()`
+  - calls the current workflow stage's Vibes text-generation Agent and returns
+    raw text
+  - generated history is retained across accepted calls when the Lua stage sets
+    `includeHistory: true`; otherwise include prior outputs in the next prompt
+  - returns a Promise; `:await()` resolves its text value
   - `options` supports:
     - `max_tokens` number
     - `temperature` number
@@ -251,66 +255,55 @@ Current guaranteed bindings:
     - `min_p` number
     - `think` boolean
     - `reasoning_mode` one of `off | think | openai`
-- `LLM.generateObject(prompt, options?)`
+    - `reasoning_effort` string
+- `LLM.generateObject(prompt, options?):await()`
   - same model call path as `LLM.generate`
-  - Lua receives the resolved object directly (no manual promise handling)
+  - returns a Promise; `:await()` resolves its object value
   - parses model output as JSON
   - requires parsed JSON to be an object (not array/primitive)
   - throws when output is not valid JSON object
-- `LLM.generateJson(prompt, options?)`
+- `LLM.generateJson(prompt, options?):await()`
   - parses any valid JSON value and may return object, array, primitive, or
     `null`
-- `LLM.generateMany(prompts, options?)`
+- `LLM.generateMany(prompts, options?):await()`
   - sequentially executes an array of prompt strings and returns an array of
     text outputs in matching order
-- `LLM.withRetry(prompt, options?, retry?)`
+- `LLM.withRetry(prompt, options?, retry?):await()`
   - retries helper-local model call failures using `{ maxAttempts, backoffMs }`
-- `LLM.generateObjectWithRetry(prompt, options?, retry?)`
+- `LLM.generateObjectWithRetry(prompt, options?, retry?):await()`
   - retries `generateObject` failures while preserving the object-only JSON
     contract
-
-Compatibility alias:
-
-- `Datagen.LLM` points to the same table as global `LLM`
 
 Example:
 
 ```lua
-Datagen.emitWarning("lua.low_confidence", "Fallback branch used")
-Datagen.emitInfo("lua.fixed_inline_think", "Fixed inline think block")
-Datagen.emitMetric("selected_count", 3)
-local greeting = Datagen.textTemplate("Hello, {name}!", { name = "Ada" })
-local updated = Datagen.set({ item = { score = 1 } }, "item.score", 2)
-local prompt = Datagen.prompt({
+Diagnostics.warning("lua.low_confidence", "Fallback branch used")
+Diagnostics.info("lua.fixed_inline_think", "Fixed inline think block")
+Diagnostics.metric("selected_count", 3)
+local greeting = Prompt.render("Hello, {name}!", { name = "Ada" }):await()
+local updated = Object.set({ item = { score = 1 } }, "item.score", 2)
+local prompt = Prompt.join({
   "Write one line summary.",
-  Datagen.codeFence(Datagen.prettyJson(updated), "json")
+  Prompt.codeFence(Json.pretty(updated), "json")
 })
-local text = LLM.withRetry(prompt, { max_tokens = 64 }, { maxAttempts = 2 })
+local text = LLM.withRetry(prompt, { max_tokens = 64 }, { maxAttempts = 2 }):await()
 local obj = LLM.generateObjectWithRetry(
   "Return {\"route\":\"ok\"} JSON only",
   { max_tokens = 64 },
   { maxAttempts = 2 }
-)
+):await()
 ```
 
 ## Runtime Globals: What Exists and What Does Not
 
 Guaranteed by Datagen:
 
-- `Datagen` global table
-- `LLM` global table
+- `Stage`, `Diagnostics`, `Check`, `Object`, `List`, `Json`, `Text`, `Regex`,
+  `Prompt`, and `LLM` namespace tables
 - script vararg context via `local ctx = ...`
 
-Not guaranteed unless your runtime settings allow it:
-
-- Lua standard library globals (for example `table`, `string`, `math`, `_G`)
-  when `openStandardLibs: false`
-
-Practical rule:
-
-- if you need stdlib helpers, enable them explicitly in
-  `lua.runtime.openStandardLibs`
-- keep scripts defensive about optional globals for portability
+Lua standard libraries are always enabled, including `table`, `string`, `math`,
+and `_G`.
 
 ## Input Source Behavior
 
@@ -342,17 +335,17 @@ That value:
 Datagen stage traces can include:
 
 ```lua
-Datagen.emitWarning(kind, message)
-Datagen.emitInfo(kind, message)
-Datagen.emitMetric(name, value)
-Datagen.emitNote(kind, value)
-Datagen.emitDebug(label, value)
+Diagnostics.warning(kind, message)
+Diagnostics.info(kind, message)
+Diagnostics.metric(name, value)
+Diagnostics.note(kind, value)
+Diagnostics.debug(label, value)
 ```
 
 - warnings are forwarded to warning reporting and run report output
 - metrics, notes, and debug entries are attached to the Lua stage trace/report
-- `emitMetric` rejects non-finite numeric values
-- `emitNote` and `emitDebug` require JSON-serializable payloads
+- `Diagnostics.metric` rejects non-finite numeric values
+- `Diagnostics.note` and `Diagnostics.debug` require JSON-serializable payloads
 
 ## Error Kinds
 

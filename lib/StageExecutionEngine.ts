@@ -1,7 +1,33 @@
-import { ChatSession, type CompletionSettings } from "./ChatSession.ts";
+import { VibesLlmExecutor } from "./llm/executor.ts";
+import type { LlmAgentExecutor } from "./llm/internal_types.ts";
+import {
+  STAGE_GENERATION_INSTRUCTIONS,
+  STAGE_GENERATION_SYSTEM,
+  StageGenerationAgent,
+} from "./llm/agents/stage_generation_agent.ts";
+import {
+  TEXT_GENERATION_INSTRUCTIONS,
+  TEXT_GENERATION_SYSTEM,
+  TextGenerationAgent,
+} from "./llm/agents/text_generation_agent.ts";
+import { ConversationRewriteAgent } from "./llm/agents/conversation_rewrite_agent.ts";
+import type {
+  CompletionSettings,
+  LlmModelConfig,
+  LlmRunMetadata,
+  LlmRunsByStage,
+} from "./llm/types.ts";
+import {
+  addLlmUsage,
+  isAuthorizationFailure,
+  isLlmStructuredOutputError,
+  LlmTruncatedOutputError,
+  ZERO_LLM_USAGE,
+} from "./llm/types.ts";
 import type {
   LuaRuntimeOptionsInput,
   StageInput,
+  StructuredOutputMode,
 } from "../structures/TaskSchema.ts";
 import { constrainToZodSchema } from "./ConstrainToZod.ts";
 import {
@@ -13,13 +39,18 @@ import {
   buildRetryFeedbackAppendix,
   type RetryFailureKind,
 } from "./RetryFeedback.ts";
-import { parseModelJson } from "./ModelJson.ts";
 import { getValueAtPath } from "./ObjectPath.ts";
 import { executeLuaStage } from "./LuaStageRuntime.ts";
-import { renderStageField } from "./ChatTemplate.ts";
+import {
+  compileLlmContext,
+  prepareStageExamples,
+} from "./llm/context_compiler.ts";
+import {
+  GeneratedHistoryController,
+  resolveHistoryTokenBudget,
+} from "./llm/generated_history.ts";
 
 export type StageExecutionErrorKind =
-  | "invalid_json"
   | "invalid_iter_input"
   | "invalid_record_transform_input"
   | "delegated_workflow_failed"
@@ -29,6 +60,7 @@ export type StageExecutionErrorKind =
   | "constrain_mismatch"
   | "validator_mismatch"
   | "model_call_failed"
+  | "model_output_truncated"
   | "interrupted";
 
 export interface StageExecutionError {
@@ -113,6 +145,7 @@ export interface StageExecutionResult {
   ok: boolean;
   traces: StageExecutionTrace[];
   outputsByStage: Record<string, unknown>;
+  llmRunsByStage: LlmRunsByStage;
   warnings: StageExecutionWarning[];
   infos?: StageExecutionInfo[];
   stageMeta?: Record<string, {
@@ -165,11 +198,13 @@ export interface DelegatedWorkflowResult {
 
 export interface StageExecutionEngineConfig {
   model: string;
+  modelConfig?: LlmModelConfig;
+  llmExecutor?: LlmAgentExecutor;
+  resolveStageModel?: (stage: StageInput) => LlmModelConfig;
   workflowPath?: string;
   luaRuntimeDefaults?: LuaRuntimeOptionsInput;
-  chatSession?: ChatSession;
-  createStageChatSession?: (stage: StageInput) => ChatSession;
   completionOptions?: CompletionSettings;
+  structuredOutputMode?: StructuredOutputMode;
   globalParallelism?: number;
   progress?: {
     onProgress?: (event: StageExecutionProgressEvent) => void;
@@ -291,6 +326,7 @@ function evaluateStageWhen(
   context: {
     initialContext?: unknown;
     outputsByStage: Record<string, unknown>;
+    llmRunsByStage: LlmRunsByStage;
   },
 ): boolean {
   if (!stage.when) return true;
@@ -300,6 +336,7 @@ function evaluateStageWhen(
     target = getValueAtPath({
       initialContext: context.initialContext,
       outputsByStage: context.outputsByStage,
+      llmRunsByStage: context.llmRunsByStage,
     }, stage.when.path);
   } catch (error) {
     if (stage.when.strict) {
@@ -330,26 +367,14 @@ function evaluateStageWhen(
   return true;
 }
 
-function toBulletList(values: string[]): string {
-  return values.map((value) => `- ${value}`).join("\n");
-}
-
 function resolveMaxAttempts(stage: StageInput): number {
   if (!stage.retry?.enabled) return 1;
   return stage.retry.maxAttempts ?? 2;
 }
 
 function isIterRetryEligible(kind: StageExecutionErrorKind): boolean {
-  return kind === "invalid_json" || kind === "constrain_mismatch" ||
+  return kind === "model_output_truncated" || kind === "constrain_mismatch" ||
     kind === "validator_mismatch";
-}
-
-function isAuthorizationFailure(message: string): boolean {
-  const normalized = message.toLowerCase();
-  return normalized.includes("http 401") || normalized.includes("http 403") ||
-    normalized.includes("unauthorized") || normalized.includes("forbidden") ||
-    normalized.includes("invalid api key") ||
-    normalized.includes("authentication");
 }
 
 function toValidatorWarning(
@@ -365,7 +390,7 @@ function toValidatorWarning(
 }
 
 export async function buildStagePrompt(
-  stage: StageInput,
+  _stage: StageInput,
   context: {
     initialContext?: unknown;
     currentIterItem?: unknown;
@@ -374,48 +399,11 @@ export async function buildStagePrompt(
       output: unknown;
     }>;
     pipelineInputRecords?: unknown[];
+    llmRunsByStage?: LlmRunsByStage;
     stage?: { identifier: string; index: number };
   },
 ): Promise<string> {
   const sections: string[] = [];
-
-  const instructions = await renderStageField(
-    stage.instructions.trim(),
-    context,
-  );
-  sections.push(`Instructions:\n${instructions}`);
-
-  if (stage.rules?.include?.length) {
-    const rendered = await Promise.all(
-      stage.rules.include.map((r) => renderStageField(r, context)),
-    );
-    sections.push(`Rules (include):\n${toBulletList(rendered)}`);
-  }
-
-  if (stage.rules?.exclude?.length) {
-    const rendered = await Promise.all(
-      stage.rules.exclude.map((r) => renderStageField(r, context)),
-    );
-    sections.push(`Rules (exclude):\n${toBulletList(rendered)}`);
-  }
-
-  const history = stage.history?.trim()
-    ? await renderStageField(stage.history.trim(), context)
-    : "";
-  if (history) {
-    sections.push(`History:\n${history}`);
-  }
-
-  if (stage.examples?.length) {
-    const examplesText = stage.examples.map((example, index) => {
-      const input = JSON.stringify(example.input, null, 2);
-      const output = JSON.stringify(example.output, null, 2);
-      return [`Example ${index + 1}:`, `Input: ${input}`, `Output: ${output}`]
-        .join("\n");
-    }).join("\n\n");
-
-    sections.push(`Examples:\n${examplesText}`);
-  }
 
   if (context.initialContext !== undefined) {
     sections.push(
@@ -449,22 +437,39 @@ export async function buildStagePrompt(
     );
   }
 
-  sections.push(
-    [
-      "Output Contract:",
-      "- Respond with JSON only.",
-      "- Do not include markdown, code fences, prose, or any non-JSON text.",
-      "- Ensure the response is valid JSON that can be parsed by JSON.parse.",
-    ].join("\n"),
-  );
+  return sections.length > 0
+    ? sections.join("\n\n")
+    : "Generate the requested stage output.";
+}
 
-  return sections.join("\n\n");
+function resolveStagePromptInput(
+  context: Parameters<typeof buildStagePrompt>[1],
+): unknown {
+  if (context.currentIterItem !== undefined) return context.currentIterItem;
+  if (context.pipelineInputRecords !== undefined) {
+    return context.pipelineInputRecords;
+  }
+  if (context.priorStageOutputs.length === 1) {
+    return context.priorStageOutputs[0].output;
+  }
+  if (context.priorStageOutputs.length > 1) {
+    return Object.fromEntries(
+      context.priorStageOutputs.map((entry) => [
+        entry.stageIdentifier,
+        entry.output,
+      ]),
+    );
+  }
+  return context.initialContext;
 }
 
 export class StageExecutionEngine {
-  private readonly chatSession: ChatSession;
-  private readonly createStageChatSession?: (stage: StageInput) => ChatSession;
+  private readonly llmExecutor: LlmAgentExecutor;
+  private readonly modelConfig: LlmModelConfig;
+  private readonly resolveStageModel?: (stage: StageInput) => LlmModelConfig;
+  private llmRunsByStage: LlmRunsByStage = {};
   private readonly completionOptions?: CompletionSettings;
+  private readonly structuredOutputMode: StructuredOutputMode;
   private readonly globalParallelism: number;
   private readonly workflowPath: string;
   private readonly luaRuntimeDefaults?: LuaRuntimeOptionsInput;
@@ -476,11 +481,17 @@ export class StageExecutionEngine {
   ) => Promise<DelegatedWorkflowResult>;
 
   constructor(config: StageExecutionEngineConfig) {
-    this.chatSession = config.chatSession ?? new ChatSession(config.model);
-    this.createStageChatSession = config.createStageChatSession;
+    this.llmExecutor = config.llmExecutor ?? new VibesLlmExecutor();
+    this.modelConfig = config.modelConfig ?? {
+      provider: "openai",
+      model: config.model,
+      endpoint: "http://localhost:11434/",
+    };
+    this.resolveStageModel = config.resolveStageModel;
     this.workflowPath = config.workflowPath ?? ".";
     this.luaRuntimeDefaults = config.luaRuntimeDefaults;
     this.completionOptions = config.completionOptions;
+    this.structuredOutputMode = config.structuredOutputMode ?? "native";
     this.globalParallelism = normalizeParallelism(config.globalParallelism);
     this.onProgress = config.progress?.onProgress;
     this.onWarning = config.progress?.onWarning;
@@ -519,12 +530,65 @@ export class StageExecutionEngine {
     return Math.max(1, Math.min(stageParallelism, this.globalParallelism));
   }
 
-  private createIsolatedStageSession(stage?: StageInput): ChatSession {
-    const session = stage && stage.model?.trim() && this.createStageChatSession
-      ? this.createStageChatSession(stage)
-      : this.chatSession.fork();
-    session.clearHistory();
-    return session;
+  private createStageAgent(stage: StageInput): StageGenerationAgent {
+    const model = this.resolveStageModel?.(stage) ?? {
+      ...this.modelConfig,
+      model: stage.model?.trim() || this.modelConfig.model,
+    };
+    return new StageGenerationAgent(this.llmExecutor, model);
+  }
+
+  private createTextAgent(stage: StageInput): TextGenerationAgent {
+    const model = this.resolveStageModel?.(stage) ?? {
+      ...this.modelConfig,
+      model: stage.model?.trim() || this.modelConfig.model,
+    };
+    return new TextGenerationAgent(this.llmExecutor, model);
+  }
+
+  private createConversationRewriteAgent(
+    stage: StageInput,
+  ): ConversationRewriteAgent {
+    const model = this.resolveStageModel?.(stage) ?? {
+      ...this.modelConfig,
+      model: stage.model?.trim() || this.modelConfig.model,
+    };
+    return new ConversationRewriteAgent(this.llmExecutor, model);
+  }
+
+  private recordLlmRun(
+    stageIdentifier: string,
+    metadata: LlmRunMetadata,
+  ): void {
+    const key = stageIdentifier.replace(/\[\d+\]$/, "");
+    const current = this.llmRunsByStage[key] ?? {
+      runs: [],
+      totals: { ...ZERO_LLM_USAGE },
+    };
+    current.runs.push(metadata);
+    current.totals = addLlmUsage(current.totals, metadata.usage);
+    current.last = metadata;
+    this.llmRunsByStage[key] = current;
+  }
+
+  private finalizeLlmRuns(): void {
+    const coordinates: Array<keyof LlmRunMetadata> = [
+      "recordIndex",
+      "itemIndex",
+      "turnIndex",
+      "attempt",
+    ];
+    for (const stageRuns of Object.values(this.llmRunsByStage)) {
+      stageRuns.runs.sort((left, right) => {
+        for (const coordinate of coordinates) {
+          const delta = Number(left[coordinate] ?? -1) -
+            Number(right[coordinate] ?? -1);
+          if (delta !== 0) return delta;
+        }
+        return left.callId.localeCompare(right.callId);
+      });
+      stageRuns.last = stageRuns.runs.at(-1);
+    }
   }
 
   private async runWithConcurrency<T>(
@@ -578,41 +642,67 @@ export class StageExecutionEngine {
       priorStageOutputs: Array<{ stageIdentifier: string; output: unknown }>;
       pipelineInputRecords?: unknown[];
     },
-    expectObjectOutput: boolean,
     promptFeedbackAppendix?: string,
     attempt = 1,
     maxAttempts = 1,
+    generatedHistory?: GeneratedHistoryController,
   ): Promise<
     {
       ok: true;
       trace: StageExecutionTrace;
       parsedJsonOutput: unknown;
       validationIssues?: ValidationIssue[];
+      commitGeneratedHistory(): void;
     } | {
       ok: false;
       trace: StageExecutionTrace;
       error: StageExecutionError;
     }
   > {
-    const prompt = await buildStagePrompt(stage, inputContextSnapshot);
-    const finalPrompt = promptFeedbackAppendix?.trim()
-      ? `${prompt}\n\n${promptFeedbackAppendix.trim()}`
-      : prompt;
+    const renderContext = {
+      ...inputContextSnapshot,
+      llmRunsByStage: this.llmRunsByStage,
+    };
+    const inputText = await buildStagePrompt(stage, renderContext);
     const completionOptions = {
       ...this.completionOptions,
       think: stage.reasoning ?? false,
     };
+    const itemMatch = /\[(\d+)\]$/.exec(stageIdentifierValue);
+    const coordinates = {
+      stageIdentifier: stageIdentifierValue.replace(/\[\d+\]$/, ""),
+      stageIndex,
+      attempt,
+      ...(itemMatch ? { itemIndex: Number(itemMatch[1]) } : {}),
+    };
+    const compiledContext = await compileLlmContext({
+      stage,
+      agentSystem: STAGE_GENERATION_SYSTEM,
+      agentInstructions: STAGE_GENERATION_INSTRUCTIONS,
+      input: resolveStagePromptInput(renderContext),
+      inputText,
+      // Rotating per item keeps a retry on the same item testing the same
+      // demonstrations, so `attempt` is deliberately not part of the offset.
+      exampleOffset: coordinates.itemIndex ?? 0,
+      hint: promptFeedbackAppendix,
+      templateContext: renderContext,
+    });
+    const messageHistory = generatedHistory?.current(
+      compiledContext.messageHistory,
+      stage.priorTurns,
+    ) ?? compiledContext.messageHistory;
+    const historyTokenBudget = generatedHistory
+      ? resolveHistoryTokenBudget(
+        stage.maxHistoryTokens,
+        completionOptions,
+      )
+      : undefined;
+    const finalPrompt = compiledContext.prompt;
 
     let rawModelOutput: string | undefined;
     let parsedJsonOutput: unknown;
-    const stageSession = this.createIsolatedStageSession(stage);
-    if (stage.system?.trim()) {
-      const rendered = await renderStageField(
-        stage.system.trim(),
-        inputContextSnapshot,
-      );
-      stageSession.setSystemMessage(rendered);
-    }
+    let commitGeneratedHistory = (): void => {};
+    const stageAgent = this.createStageAgent(stage);
 
     if (stage.constrain) {
       let constrainSchema;
@@ -647,25 +737,53 @@ export class StageExecutionEngine {
       }
 
       try {
-        parsedJsonOutput = await stageSession.sendStructured(
-          finalPrompt,
-          constrainSchema,
-          completionOptions,
-        );
+        const result = await stageAgent.run({
+          prompt: finalPrompt,
+          systemPrompt: compiledContext.systemPrompt,
+          instructions: compiledContext.instructions ?? "",
+          messageHistory,
+          historyTokenBudget,
+          schema: constrainSchema,
+          outputMode: this.structuredOutputMode,
+          settings: completionOptions,
+          coordinates,
+        });
+        parsedJsonOutput = result.output;
+        commitGeneratedHistory = () =>
+          result.commitGeneratedHistory(generatedHistory);
+        this.recordLlmRun(stageIdentifierValue, result.metadata);
         rawModelOutput = JSON.stringify(parsedJsonOutput);
       } catch (error) {
+        if (
+          error && typeof error === "object" && "metadata" in error &&
+          error.metadata
+        ) {
+          this.recordLlmRun(
+            stageIdentifierValue,
+            error.metadata as LlmRunMetadata,
+          );
+        }
         const maybeRawOutput = error && typeof error === "object" &&
             "rawOutput" in error &&
             typeof (error as { rawOutput?: unknown }).rawOutput === "string"
           ? (error as { rawOutput: string }).rawOutput
           : undefined;
+        const structuredFailure = isLlmStructuredOutputError(error);
         const executionError: StageExecutionError = {
-          kind: "constrain_mismatch",
+          kind: error instanceof LlmTruncatedOutputError
+            ? "model_output_truncated"
+            : structuredFailure
+            ? "constrain_mismatch"
+            : "model_call_failed",
           stageIdentifier: stageIdentifierValue,
           stageIndex,
-          message: error instanceof Error
+          message: structuredFailure && error instanceof Error
             ? `Model output does not satisfy stage constrain schema: ${error.message}`
-            : "Model output does not satisfy stage constrain schema",
+            : error instanceof Error
+            ? error.message
+            : structuredFailure
+            ? "Model output does not satisfy stage constrain schema"
+            : "Model call failed",
           retryable: true,
           rawModelOutput: maybeRawOutput,
           cause: error,
@@ -689,17 +807,42 @@ export class StageExecutionEngine {
       }
     } else {
       try {
-        rawModelOutput = await stageSession.send(
-          finalPrompt,
-          completionOptions,
-        );
+        const result = await stageAgent.run({
+          prompt: finalPrompt,
+          systemPrompt: compiledContext.systemPrompt,
+          instructions: compiledContext.instructions ?? "",
+          messageHistory,
+          historyTokenBudget,
+          settings: completionOptions,
+          coordinates,
+        });
+        rawModelOutput = result.output as string;
+        commitGeneratedHistory = () =>
+          result.commitGeneratedHistory(generatedHistory);
+        this.recordLlmRun(stageIdentifierValue, result.metadata);
       } catch (error) {
+        if (
+          error && typeof error === "object" && "metadata" in error &&
+          error.metadata
+        ) {
+          this.recordLlmRun(
+            stageIdentifierValue,
+            error.metadata as LlmRunMetadata,
+          );
+        }
         const executionError: StageExecutionError = {
-          kind: "model_call_failed",
+          kind: error instanceof LlmTruncatedOutputError
+            ? "model_output_truncated"
+            : "model_call_failed",
           stageIdentifier: stageIdentifierValue,
           stageIndex,
           message: error instanceof Error ? error.message : "Model call failed",
           retryable: true,
+          rawModelOutput:
+            error && typeof error === "object" && "rawOutput" in error &&
+              typeof error.rawOutput === "string"
+              ? error.rawOutput
+              : undefined,
           cause: error,
         };
 
@@ -719,68 +862,7 @@ export class StageExecutionEngine {
         };
       }
 
-      try {
-        parsedJsonOutput = parseModelJson(rawModelOutput);
-      } catch (error) {
-        const executionError: StageExecutionError = {
-          kind: "invalid_json",
-          stageIdentifier: stageIdentifierValue,
-          stageIndex,
-          message: "Model output is not valid JSON",
-          retryable: true,
-          rawModelOutput,
-          cause: error,
-        };
-
-        return {
-          ok: false,
-          error: executionError,
-          trace: {
-            stageIdentifier: stageIdentifierValue,
-            stageIndex,
-            attempt,
-            maxAttempts,
-            promptSnapshot: finalPrompt,
-            inputContextSnapshot,
-            rawModelOutput,
-            error: executionError,
-            success: false,
-          },
-        };
-      }
-    }
-
-    if (
-      expectObjectOutput &&
-      (typeof parsedJsonOutput !== "object" || parsedJsonOutput === null ||
-        Array.isArray(parsedJsonOutput))
-    ) {
-      const executionError: StageExecutionError = {
-        kind: "invalid_json",
-        stageIdentifier: stageIdentifierValue,
-        stageIndex,
-        message:
-          "Iter stage output must be a single JSON object (not an array or primitive)",
-        retryable: true,
-        rawModelOutput,
-      };
-
-      return {
-        ok: false,
-        error: executionError,
-        trace: {
-          stageIdentifier: stageIdentifierValue,
-          stageIndex,
-          attempt,
-          maxAttempts,
-          promptSnapshot: finalPrompt,
-          inputContextSnapshot,
-          rawModelOutput,
-          parsedJsonOutput,
-          error: executionError,
-          success: false,
-        },
-      };
+      parsedJsonOutput = rawModelOutput;
     }
 
     if (stage.validate) {
@@ -794,6 +876,7 @@ export class StageExecutionEngine {
             ok: true,
             parsedJsonOutput,
             validationIssues: validationResult.issues,
+            commitGeneratedHistory,
             trace: {
               stageIdentifier: stageIdentifierValue,
               stageIndex,
@@ -844,6 +927,7 @@ export class StageExecutionEngine {
     return {
       ok: true,
       parsedJsonOutput,
+      commitGeneratedHistory,
       trace: {
         stageIdentifier: stageIdentifierValue,
         stageIndex,
@@ -868,7 +952,7 @@ export class StageExecutionEngine {
       priorStageOutputs: Array<{ stageIdentifier: string; output: unknown }>;
       pipelineInputRecords?: unknown[];
     },
-    expectObjectOutput: boolean,
+    generatedHistory?: GeneratedHistoryController,
   ): Promise<
     {
       ok: true;
@@ -895,14 +979,15 @@ export class StageExecutionEngine {
         stageIdentifierValue,
         stageIndex,
         inputContextSnapshot,
-        expectObjectOutput,
         feedbackAppendix,
         attempt,
         maxAttempts,
+        generatedHistory,
       );
 
       traces.push(run.trace);
       if (run.ok) {
+        run.commitGeneratedHistory();
         return {
           ok: true,
           parsedJsonOutput: run.parsedJsonOutput,
@@ -931,6 +1016,7 @@ export class StageExecutionEngine {
         attempt,
         maxAttempts,
         failureKind: run.error.kind as RetryFailureKind,
+        responseFormat: stage.constrain ? "json" : "text",
         reason: run.error.message,
         validationIssues: run.trace.validationIssues,
         previousOutput: run.trace.rawModelOutput,
@@ -945,7 +1031,8 @@ export class StageExecutionEngine {
     initialContext?: unknown,
     pipelineInputRecords?: unknown[],
   ): Promise<StageExecutionResult> {
-    this.chatSession.clearHistory();
+    stages = stages.map(prepareStageExamples);
+    this.llmRunsByStage = {};
 
     const traces: StageExecutionTrace[] = [];
     const outputsByStage: Record<string, unknown> = {};
@@ -993,6 +1080,7 @@ export class StageExecutionEngine {
         ok: false,
         traces,
         outputsByStage,
+        llmRunsByStage: this.llmRunsByStage,
         warnings,
         stageStatuses,
         dependencyGraph,
@@ -1032,6 +1120,7 @@ export class StageExecutionEngine {
       const shouldRun = evaluateStageWhen(stage, {
         initialContext,
         outputsByStage,
+        llmRunsByStage: this.llmRunsByStage,
       });
       if (!shouldRun) {
         stageStatuses[identifier] = "skipped";
@@ -1076,6 +1165,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1111,6 +1201,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1179,6 +1270,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1240,6 +1332,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1266,6 +1359,14 @@ export class StageExecutionEngine {
           delegate: stage.delegate,
           mappedInput,
         });
+        for (
+          const [childStageKey, childRuns] of Object.entries(
+            delegated.result.llmRunsByStage ?? {},
+          )
+        ) {
+          this.llmRunsByStage[`${identifier}::${childStageKey}`] =
+            structuredClone(childRuns);
+        }
 
         this.emitProgress({
           stageIdentifier: identifier,
@@ -1356,6 +1457,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -1411,6 +1513,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1471,6 +1574,10 @@ export class StageExecutionEngine {
         const source = stage.input?.source ??
           (index === 0 ? "pipeline_input" : "previous_stage");
 
+        const dependencyOutputs = node.dependencies.map((dependency) => ({
+          stageIdentifier: dependency,
+          output: outputsByStage[dependency],
+        }));
         const inputContextSnapshot = source === "pipeline_input"
           ? {
             initialContext,
@@ -1480,7 +1587,7 @@ export class StageExecutionEngine {
           }
           : {
             initialContext,
-            priorStageOutputs: [...priorStageOutputs],
+            priorStageOutputs: dependencyOutputs,
             stage: { identifier, index },
           };
 
@@ -1489,7 +1596,6 @@ export class StageExecutionEngine {
           identifier,
           index,
           inputContextSnapshot,
-          false,
         );
 
         traces.push({ ...run.trace, stageStatus: "executed" });
@@ -1498,6 +1604,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1562,6 +1669,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1579,6 +1687,23 @@ export class StageExecutionEngine {
           : source === "previous_stage" && dependencyKey
           ? outputsByStage[dependencyKey]
           : undefined;
+        const generatedHistory = stage.includeHistory
+          ? new GeneratedHistoryController()
+          : undefined;
+        const luaTemplateContext = {
+          initialContext,
+          priorStageOutputs: node.dependencies.map((dependency) => ({
+            stageIdentifier: dependency,
+            output: outputsByStage[dependency],
+          })),
+          pipelineInputRecords: pipelineInputRecords ?? undefined,
+          llmRunsByStage: this.llmRunsByStage,
+          stage: { identifier, index },
+        };
+        // Counts this stage's model calls so repeated Lua helpers can rotate
+        // demonstrations. Declared here, not inside llmRequest, so it survives
+        // across invocations.
+        let luaCallOffset = 0;
 
         const run = await executeLuaStage({
           stage,
@@ -1589,6 +1714,7 @@ export class StageExecutionEngine {
           context: {
             initialContext,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             stageInput,
             stageIdentifier: identifier,
             stageIndex: index,
@@ -1601,25 +1727,39 @@ export class StageExecutionEngine {
               think: stage.reasoning ?? false,
               ...options,
             };
-            const session = this.createIsolatedStageSession(stage);
-            if (stage.system?.trim()) {
-              const priorStageOutputs = Object.entries(outputsByStage)
-                .map(([stageIdentifier, output]) => ({
-                  stageIdentifier,
-                  output,
-                }));
-              const rendered = await renderStageField(
-                stage.system.trim(),
-                {
-                  initialContext,
-                  priorStageOutputs,
-                  pipelineInputRecords: pipelineInputRecords ?? undefined,
-                  stage: { identifier, index },
-                },
-              );
-              session.setSystemMessage(rendered);
-            }
-            return await session.send(prompt, resolvedOptions);
+            const compiledContext = await compileLlmContext({
+              stage,
+              agentSystem: TEXT_GENERATION_SYSTEM,
+              agentInstructions: TEXT_GENERATION_INSTRUCTIONS,
+              input: prompt,
+              inputText: prompt,
+              // Every helper invocation is its own model call, so a counter is
+              // what lets `randomExamples` deal a different slice to each one.
+              exampleOffset: luaCallOffset++,
+              templateContext: luaTemplateContext,
+            });
+            const result = await this.createTextAgent(stage).run({
+              prompt: compiledContext.prompt,
+              systemPrompt: compiledContext.systemPrompt,
+              instructions: compiledContext.instructions,
+              messageHistory: generatedHistory?.current(
+                compiledContext.messageHistory,
+                stage.priorTurns,
+              ) ?? compiledContext.messageHistory,
+              historyTokenBudget: generatedHistory
+                ? resolveHistoryTokenBudget(
+                  stage.maxHistoryTokens,
+                  resolvedOptions,
+                )
+                : undefined,
+              settings: resolvedOptions,
+              coordinates: { stageIdentifier: identifier, stageIndex: index },
+            });
+            this.recordLlmRun(identifier, result.metadata);
+            return {
+              output: result.output,
+              commit: () => result.commitGeneratedHistory(generatedHistory),
+            };
           },
         });
 
@@ -1684,6 +1824,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1732,6 +1873,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -1776,6 +1918,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -1826,6 +1969,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1909,6 +2053,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -1948,6 +2093,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -1986,6 +2132,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -2027,14 +2174,27 @@ export class StageExecutionEngine {
               const rewriteResult = await rewriteConversationRecord(
                 currentRecord,
                 stage,
-                () => this.createIsolatedStageSession(stage),
+                () => this.createConversationRewriteAgent(stage),
                 this.completionOptions,
                 this.workflowPath,
                 this.luaRuntimeDefaults,
                 initialContext,
                 outputsByStage,
                 pipelineInputRecords,
+                recordIndex,
+                false,
+                () => {},
+                this.llmRunsByStage,
+                () => this.createTextAgent(stage),
               );
+              for (const metadata of rewriteResult.llmRuns) {
+                this.recordLlmRun(identifier, {
+                  ...metadata,
+                  stageIdentifier: identifier,
+                  stageIndex: index,
+                  recordIndex,
+                });
+              }
               const recordValidationResult = validateStageValue(
                 rewriteResult.record,
                 stage.validate,
@@ -2146,6 +2306,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -2196,6 +2357,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -2259,6 +2421,7 @@ export class StageExecutionEngine {
               ok: false,
               traces,
               outputsByStage,
+              llmRunsByStage: this.llmRunsByStage,
               warnings,
               stageStatuses,
               dependencyGraph,
@@ -2304,6 +2467,7 @@ export class StageExecutionEngine {
           ok: false,
           traces,
           outputsByStage,
+          llmRunsByStage: this.llmRunsByStage,
           warnings,
           stageStatuses,
           dependencyGraph,
@@ -2341,6 +2505,7 @@ export class StageExecutionEngine {
           ok: false,
           traces,
           outputsByStage,
+          llmRunsByStage: this.llmRunsByStage,
           warnings,
           stageStatuses,
           dependencyGraph,
@@ -2378,6 +2543,7 @@ export class StageExecutionEngine {
           ok: false,
           traces,
           outputsByStage,
+          llmRunsByStage: this.llmRunsByStage,
           warnings,
           stageStatuses,
           dependencyGraph,
@@ -2390,9 +2556,13 @@ export class StageExecutionEngine {
       }
 
       const iterResults: unknown[] = new Array(previousOutput.length);
-      const nonArrayPriorStageOutputs = priorStageOutputs.filter((entry) =>
-        !Array.isArray(entry.output)
-      );
+      const generatedHistory = stage.includeHistory
+        ? new GeneratedHistoryController()
+        : undefined;
+      const nonArrayPriorStageOutputs = node.dependencies.map((dependency) => ({
+        stageIdentifier: dependency,
+        output: outputsByStage[dependency],
+      })).filter((entry) => !Array.isArray(entry.output));
       const completedState = { count: 0 };
       this.emitProgress({
         stageIdentifier: identifier,
@@ -2425,7 +2595,7 @@ export class StageExecutionEngine {
             `${identifier}[${itemIndex}]`,
             index,
             inputContextSnapshot,
-            true,
+            generatedHistory,
           );
           completedState.count++;
           this.emitProgress({
@@ -2452,6 +2622,7 @@ export class StageExecutionEngine {
             ok: false,
             traces,
             outputsByStage,
+            llmRunsByStage: this.llmRunsByStage,
             warnings,
             stageStatuses,
             dependencyGraph,
@@ -2491,10 +2662,12 @@ export class StageExecutionEngine {
       });
     }
 
+    this.finalizeLlmRuns();
     return {
       ok: true,
       traces,
       outputsByStage,
+      llmRunsByStage: this.llmRunsByStage,
       warnings,
       infos,
       stageStatuses,

@@ -1,15 +1,28 @@
-import { loadPipelineFromFile } from "./PipelineLoader.ts";
+import {
+  loadPipelineFromFile,
+  PipelineValidationError,
+} from "./PipelineLoader.ts";
 import {
   type DelegatedWorkflowResult,
   StageExecutionEngine,
   type StageExecutionResult,
 } from "./StageExecutionEngine.ts";
+import { VibesLlmExecutor } from "./llm/executor.ts";
+import type { LlmAgentExecutor } from "./llm/internal_types.ts";
+import { ConversationRewriteAgent } from "./llm/agents/conversation_rewrite_agent.ts";
+import { TextGenerationAgent } from "./llm/agents/text_generation_agent.ts";
+import type {
+  CompletionSettings,
+  LlmExecutionHooks,
+  LlmModelConfig,
+  LlmRunsByStage,
+} from "./llm/types.ts";
 import {
-  ChatSession,
-  type ChatSessionBackendOptions,
-  type ChatSessionDebugHooks,
-  type CompletionSettings,
-} from "./ChatSession.ts";
+  addLlmUsage,
+  isAuthorizationFailure,
+  ZERO_LLM_USAGE,
+} from "./llm/types.ts";
+import { prepareStageExamples } from "./llm/context_compiler.ts";
 import {
   countInputDatasetRecords,
   loadInputDataset,
@@ -18,8 +31,6 @@ import {
 import { rewriteConversationRecord } from "./ConversationRewrite.ts";
 import { validateStageValue } from "./StageValidator.ts";
 import type {
-  ChatTemplateSource,
-  CompletionMode,
   PipelineDocument,
   PipelineProvider,
   StageInput,
@@ -40,8 +51,6 @@ export interface WorkflowRunOverrides {
   parallelism?: number;
   resumePath?: string;
   checkpointEvery?: number;
-  completionMode?: CompletionMode;
-  chatTemplate?: string | ChatTemplateSource;
 }
 
 export interface DelegationContext {
@@ -87,6 +96,7 @@ interface RunCheckpoint {
   nextRecordOffset: number;
   outputJsonlPath?: string;
   updatedAt: string;
+  llmRunsByStage?: LlmRunsByStage;
 }
 
 async function resolveCanonicalWorkflowPath(path: string): Promise<string> {
@@ -290,6 +300,10 @@ async function loadRunCheckpoint(path: string): Promise<RunCheckpoint> {
     updatedAt: typeof candidate.updatedAt === "string"
       ? candidate.updatedAt
       : new Date().toISOString(),
+    llmRunsByStage: candidate.llmRunsByStage &&
+        typeof candidate.llmRunsByStage === "object"
+      ? candidate.llmRunsByStage as LlmRunsByStage
+      : undefined,
   };
 }
 
@@ -359,7 +373,9 @@ async function runStreamingRecordTransform(
     stageIdentifier: string;
     stageIndex: number;
     inputRecords: AsyncGenerator<unknown>;
-    chatSession: ChatSession;
+    llmExecutor: LlmAgentExecutor;
+    modelConfig: LlmModelConfig;
+    initialLlmRunsByStage?: LlmRunsByStage;
     completionOptions: CompletionSettings;
     reporter?: CliReporter;
     outputJsonlPath: string;
@@ -375,10 +391,14 @@ async function runStreamingRecordTransform(
     abortSignal?: AbortSignal;
   },
 ): Promise<StageExecutionResult & { processedCount: number }> {
+  input = { ...input, stage: prepareStageExamples(input.stage) };
   const warnings: StageExecutionResult["warnings"] = [];
   const infos: StageExecutionResult["infos"] = [];
   const traces: StageExecutionResult["traces"] = [];
   const outputsByStage: StageExecutionResult["outputsByStage"] = {};
+  const llmRunsByStage: LlmRunsByStage = structuredClone(
+    input.initialLlmRunsByStage ?? {},
+  );
   const stageStatuses: StageExecutionResult["stageStatuses"] = {
     [input.stageIdentifier]: "executed",
   };
@@ -433,12 +453,14 @@ async function runStreamingRecordTransform(
         nextRecordOffset: input.checkpointBaseOffset + processedCount,
         outputJsonlPath: input.outputJsonlPath,
         updatedAt: new Date().toISOString(),
+        llmRunsByStage,
       });
     }
     return {
       ok: false,
       traces,
       outputsByStage,
+      llmRunsByStage,
       warnings,
       infos,
       stageStatuses,
@@ -468,16 +490,39 @@ async function runStreamingRecordTransform(
     const rewriteResult = await rewriteConversationRecord(
       record,
       input.stage,
-      () => input.chatSession.fork(),
+      () => new ConversationRewriteAgent(input.llmExecutor, input.modelConfig),
       input.completionOptions,
       input.pipelinePath,
       input.pipeline.luaRuntime,
       undefined, // initialContext — not available at this call site
       undefined, // outputsByStage — not available at this call site
+      undefined,
+      recordIndex,
+      true,
+      () => {},
+      llmRunsByStage,
+      () => new TextGenerationAgent(input.llmExecutor, input.modelConfig),
     );
+    for (const metadata of rewriteResult.llmRuns) {
+      const current = llmRunsByStage[input.stageIdentifier] ?? {
+        runs: [],
+        totals: { ...ZERO_LLM_USAGE },
+      };
+      const normalized = {
+        ...metadata,
+        stageIdentifier: input.stageIdentifier,
+        stageIndex: input.stageIndex,
+        recordIndex,
+      };
+      current.runs.push(normalized);
+      current.totals = addLlmUsage(current.totals, normalized.usage);
+      current.last = normalized;
+      llmRunsByStage[input.stageIdentifier] = current;
+    }
 
     const fatalRewriteWarning = rewriteResult.warnings.find((warning) =>
-      warning.kind === "model_call_failed"
+      warning.kind === "model_call_failed" &&
+      isAuthorizationFailure(warning.message)
     );
     if (fatalRewriteWarning) {
       const executionError = {
@@ -502,6 +547,7 @@ async function runStreamingRecordTransform(
         ok: false,
         traces,
         outputsByStage,
+        llmRunsByStage,
         warnings,
         infos,
         stageStatuses,
@@ -549,6 +595,7 @@ async function runStreamingRecordTransform(
         ok: false,
         traces,
         outputsByStage,
+        llmRunsByStage,
         warnings,
         infos,
         stageStatuses,
@@ -653,6 +700,7 @@ async function runStreamingRecordTransform(
         nextRecordOffset: input.checkpointBaseOffset + processedCount,
         outputJsonlPath: input.outputJsonlPath,
         updatedAt: new Date().toISOString(),
+        llmRunsByStage,
       });
     }
 
@@ -674,6 +722,7 @@ async function runStreamingRecordTransform(
       nextRecordOffset: input.checkpointBaseOffset + processedCount,
       outputJsonlPath: input.outputJsonlPath,
       updatedAt: new Date().toISOString(),
+      llmRunsByStage,
     });
   }
 
@@ -681,6 +730,7 @@ async function runStreamingRecordTransform(
     ok: true,
     traces,
     outputsByStage,
+    llmRunsByStage,
     warnings,
     infos,
     stageStatuses,
@@ -867,6 +917,21 @@ export async function executeWorkflowFile(
   const allowStreaming = input.allowStreaming ?? true;
   const writeArtifacts = input.writeArtifacts ?? true;
 
+  const globalParallelism = input.overrides.parallelism ?? 1;
+  const concurrentHistoryStage = pipeline.stages.find((stage) => {
+    if (!stage.includeHistory || (stage.mode ?? "batch") !== "iter") {
+      return false;
+    }
+    return Math.min(stage.parallelism ?? 1, globalParallelism) > 1;
+  });
+  if (concurrentHistoryStage) {
+    throw new PipelineValidationError(
+      `Pipeline configuration is invalid: includeHistory requires sequential execution, but stage '${
+        concurrentHistoryStage.id ?? concurrentHistoryStage.name ?? "iter"
+      }' has effective parallelism greater than 1`,
+    );
+  }
+
   const checkpoint = input.overrides.resumePath
     ? await loadRunCheckpoint(input.overrides.resumePath)
     : undefined;
@@ -928,7 +993,6 @@ export async function executeWorkflowFile(
     : undefined;
 
   const model = input.overrides.model ?? pipeline.model ??
-    pipeline.models?.[0]?.model ??
     Deno.env.get("DATAGEN_MODEL") ??
     Deno.env.get("OLLAMA_MODEL");
   if (!model) {
@@ -939,7 +1003,7 @@ export async function executeWorkflowFile(
 
   const provider = resolveProvider(input.overrides.provider, pipeline.provider);
   const endpoint = input.overrides.endpoint ?? pipeline.endpoint ??
-    Deno.env.get("DATAGEN_OPENAI_ENDPOINT");
+    Deno.env.get("DATAGEN_OPENAI_ENDPOINT") ?? "http://localhost:11434";
   const apiKey = resolveApiKey(input.overrides, pipeline.apiKeyEnv);
   const httpReferer = resolvePreferredValue(
     input.overrides.httpReferer,
@@ -997,11 +1061,20 @@ export async function executeWorkflowFile(
     }
   }
 
-  const debugHooks: ChatSessionDebugHooks = input.showThoughts
-    ? {
-      onThoughts: (thoughts) => input.reporter?.onThoughts(thoughts),
-    }
-    : {};
+  const debugHooks: LlmExecutionHooks = {
+    ...(input.showThoughts
+      ? {
+        onThoughts: (thoughts: string) => input.reporter?.onThoughts(thoughts),
+      }
+      : {}),
+    onMetadataWarning: (message) =>
+      input.reporter?.onWarning({
+        stageIdentifier: "llm",
+        stageIndex: -1,
+        kind: "llm_metadata_omitted",
+        message,
+      }),
+  };
 
   const delegation = input.delegation ?? {
     depth: 0,
@@ -1009,37 +1082,28 @@ export async function executeWorkflowFile(
     ancestryWorkflowPaths: [resolvedWorkflowPath],
   };
 
-  const buildChatSession = (stageModel?: string) =>
-    new ChatSession(
-      stageModel?.trim() || model,
-      {
-        max_tokens: pipeline.maxTokens,
-        temperature: pipeline.temperature,
-        reasoning_mode: pipeline.reasoningMode ?? "off",
-      },
-      {
-        provider,
-        endpoint,
-        apiKey,
-        httpReferer,
-        xTitle,
-        structuredOutputMode: pipeline.structuredOutputMode,
-        completionMode: input.overrides.completionMode ??
-          pipeline.completionMode,
-        chatTemplate: input.overrides.chatTemplate ?? pipeline.chatTemplate,
-        workflowDir: resolvedWorkflowPath.replace(/[\\/][^\\/]+$/, ""),
-        models: stageModel?.trim() ? undefined : pipeline.models,
-      } satisfies ChatSessionBackendOptions,
-      debugHooks,
-    );
+  const llmExecutor = new VibesLlmExecutor(debugHooks);
+  const modelConfig: LlmModelConfig = {
+    provider,
+    endpoint,
+    model,
+    apiKey,
+    httpReferer,
+    xTitle,
+  };
 
-  const buildEngine = (chatSession: ChatSession) =>
+  const buildEngine = () =>
     new StageExecutionEngine({
       model,
+      modelConfig,
+      llmExecutor,
       workflowPath: resolvedWorkflowPath,
       luaRuntimeDefaults: pipeline.luaRuntime,
-      chatSession,
-      createStageChatSession: (stage) => buildChatSession(stage.model),
+      resolveStageModel: (stage) => ({
+        ...modelConfig,
+        model: stage.model?.trim() || modelConfig.model,
+      }),
+      structuredOutputMode: pipeline.structuredOutputMode,
       globalParallelism: input.overrides.parallelism,
       completionOptions: {
         max_tokens: input.overrides.completionOptions?.max_tokens ??
@@ -1055,6 +1119,7 @@ export async function executeWorkflowFile(
         min_p: input.overrides.completionOptions?.min_p ??
           pipeline.minP,
         reasoning_mode: pipeline.reasoningMode ?? "off",
+        reasoning_effort: pipeline.reasoningEffort,
       },
       progress: {
         onProgress: (event) => input.reporter?.onProgress(event),
@@ -1163,6 +1228,7 @@ export async function executeWorkflowFile(
     infos: NonNullable<StageExecutionResult["infos"]> = [],
     stageStatuses?: StageExecutionResult["stageStatuses"],
     dependencyGraph?: StageExecutionResult["dependencyGraph"],
+    llmRunsByStage: LlmRunsByStage = {},
   ): StageExecutionResult => {
     const interruptedStageIdentifier = stageIdentifier(stage, stageIndex);
     const executionError = {
@@ -1189,6 +1255,7 @@ export async function executeWorkflowFile(
         },
       ],
       outputsByStage,
+      llmRunsByStage,
       warnings,
       infos,
       stageStatuses: stageStatuses ?? {
@@ -1267,7 +1334,12 @@ export async function executeWorkflowFile(
       stageIdentifier: currentStageIdentifier,
       stageIndex: 0,
       inputRecords: streamInputDataset(effectiveInput!),
-      chatSession: buildChatSession(pipeline.stages[0].model),
+      llmExecutor,
+      modelConfig: {
+        ...modelConfig,
+        model: pipeline.stages[0].model?.trim() || modelConfig.model,
+      },
+      initialLlmRunsByStage: checkpoint?.llmRunsByStage,
       completionOptions: {
         max_tokens: input.overrides.completionOptions?.max_tokens ??
           pipeline.maxTokens,
@@ -1282,6 +1354,7 @@ export async function executeWorkflowFile(
         min_p: input.overrides.completionOptions?.min_p ??
           pipeline.minP,
         reasoning_mode: pipeline.reasoningMode ?? "off",
+        reasoning_effort: pipeline.reasoningEffort,
       },
       reporter: input.reporter,
       outputJsonlPath,
@@ -1303,7 +1376,7 @@ export async function executeWorkflowFile(
         return buildInterruptedResult(pipeline.stages[0], 0);
       }
       if (repeatCount <= 1) {
-        return await buildEngine(buildChatSession()).executeStages(
+        return await buildEngine().executeStages(
           pipeline.stages,
           input.initialContext,
           input.pipelineInputRecordsOverride ?? loadedInput?.records,
@@ -1314,6 +1387,7 @@ export async function executeWorkflowFile(
       const aggregatedWarnings: StageExecutionResult["warnings"] = [];
       const aggregatedInfos: NonNullable<StageExecutionResult["infos"]> = [];
       const aggregatedTraces: StageExecutionResult["traces"] = [];
+      const aggregatedLlmRunsByStage: LlmRunsByStage = {};
       let lastIterationResult: StageExecutionResult | undefined;
 
       for (let repeatIndex = 0; repeatIndex < repeatCount; repeatIndex++) {
@@ -1327,10 +1401,11 @@ export async function executeWorkflowFile(
             aggregatedInfos,
             lastIterationResult?.stageStatuses,
             lastIterationResult?.dependencyGraph,
+            aggregatedLlmRunsByStage,
           );
         }
 
-        const iterationEngine = buildEngine(buildChatSession());
+        const iterationEngine = buildEngine();
         const iterationResult = await iterationEngine.executeStages(
           pipeline.stages,
           input.initialContext,
@@ -1363,6 +1438,20 @@ export async function executeWorkflowFile(
         ) {
           (aggregatedOutputsByStage[stageKey] ??= []).push(stageOutput);
         }
+        for (
+          const [stageKey, stageRuns] of Object.entries(
+            iterationResult.llmRunsByStage ?? {},
+          )
+        ) {
+          const aggregated = aggregatedLlmRunsByStage[stageKey] ?? {
+            runs: [],
+            totals: { ...ZERO_LLM_USAGE },
+          };
+          aggregated.runs.push(...stageRuns.runs);
+          aggregated.totals = addLlmUsage(aggregated.totals, stageRuns.totals);
+          aggregated.last = stageRuns.last;
+          aggregatedLlmRunsByStage[stageKey] = aggregated;
+        }
 
         lastIterationResult = iterationResult;
         if (!iterationResult.ok) {
@@ -1370,6 +1459,7 @@ export async function executeWorkflowFile(
             ok: false,
             traces: aggregatedTraces,
             outputsByStage: aggregatedOutputsByStage,
+            llmRunsByStage: aggregatedLlmRunsByStage,
             warnings: aggregatedWarnings,
             infos: aggregatedInfos,
             stageStatuses: iterationResult.stageStatuses,
@@ -1388,6 +1478,7 @@ export async function executeWorkflowFile(
         ok: true,
         traces: aggregatedTraces,
         outputsByStage: aggregatedOutputsByStage,
+        llmRunsByStage: aggregatedLlmRunsByStage,
         warnings: aggregatedWarnings,
         infos: aggregatedInfos,
         stageStatuses: lastIterationResult?.stageStatuses ?? {},

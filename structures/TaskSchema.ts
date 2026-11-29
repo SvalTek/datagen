@@ -20,19 +20,27 @@ import { z } from "zod";
 
 export type PipelineReasoningMode = "off" | "think" | "openai";
 export type PipelineProvider = "openai" | "ollama";
-export type StructuredOutputMode = "object" | "json" | "json-array" | "off";
-export type CompletionMode = "chat" | "text";
-
-export type ChatTemplateSource =
-  | { source: "inline"; code: string }
-  | { source: "file"; filePath: string }
-  | { source: "named"; name: string };
+export type StructuredOutputMode = "native" | "tool" | "prompted";
 
 export interface TurnExample {
   /** The input for the example, which can be a string or an array of strings. */
   input: string | string[];
   /** The expected output for the example, which can be a string or an array of strings. */
   output: string | string[];
+}
+
+export interface StagePromptTemplates {
+  /** OPTIONAL: Nunjucks template for the Vibes systemPrompt block. */
+  system?: string;
+  /** OPTIONAL: Nunjucks template for the Vibes instructions block. */
+  instructions?: string;
+  /** OPTIONAL: Nunjucks template for the final user prompt. */
+  user?: string;
+}
+
+export interface SyntheticHistoryTurn {
+  role: "system" | "user" | "assistant";
+  content: string;
 }
 
 export interface Stage {
@@ -44,7 +52,7 @@ export interface Stage {
   id?: string;
   /** OPTIONAL: The description of the stage. */
   description?: string;
-  /** OPTIONAL: Per-stage model override. References a model name from pipeline.models or a raw model string. */
+  /** OPTIONAL: Raw per-stage model override. */
   model?: string;
   /** The instructions for the stage. */
   instructions: string;
@@ -67,16 +75,35 @@ export interface Stage {
     exclude?: string[];
   };
 
-  /** OPTIONAL: A prompt-text string representing interactions or context for this stage.
-   * Can be used to provide additional information or context to the model which may be relevant for generating responses.
-   * (e.g., previous conversations, user preferences, or any relevant background information).
-   */
-  history?: string;
+  /** OPTIONAL: Authored non-conversational context included in the final user prompt. */
+  context?: string;
+
+  /** OPTIONAL: Workflow-authored synthetic history emitted as real chat turns. */
+  history?: SyntheticHistoryTurn[];
 
   /** OPTIONAL: A list of Example objects that provide sample interactions or data relevant to this stage.
    * Each Example can include input-output pairs or any relevant examples that can help guide the model's behavior during this stage.
    */
   examples?: TurnExample[];
+
+  /** OPTIONAL: Max prior conversation turns sent as history (sliding window). */
+  priorTurns?: number;
+
+  /** OPTIONAL: Max examples rendered into the <examples> block. */
+  exampleCount?: number;
+
+  /** OPTIONAL: Deal a different example slice per turn instead of the first N. */
+  randomExamples?: boolean;
+
+  /** OPTIONAL: Seed for example selection, for reproducible runs. */
+  exampleSeed?: number;
+
+  /** OPTIONAL: Inline Nunjucks overrides for the logical prompt blocks. */
+  promptTemplates?: StagePromptTemplates;
+  /** OPTIONAL: Accumulate successful generated Agent messages. Defaults to false. */
+  includeHistory?: boolean;
+  /** OPTIONAL: Token budget for generated history. Requires includeHistory. */
+  maxHistoryTokens?: number;
 
   /** OPTIONAL: Enables model reasoning/thinking mode for this stage. Defaults to false. */
   reasoning?: boolean;
@@ -109,6 +136,8 @@ export interface Stage {
     roleField: string;
     contentField: string;
     targetRoles: string[];
+    /** OPTIONAL: Keep only the N turns immediately before the target turn. */
+    priorTurns?: number;
     includeOriginalTargetTurn?: boolean;
     turnPreprocess?: {
       source: "inline" | "file";
@@ -116,7 +145,6 @@ export interface Stage {
       filePath?: string;
       runtime?: {
         functionTimeoutMs?: number;
-        openStandardLibs?: boolean;
         injectObjects?: boolean;
         enableProxy?: boolean;
         traceAllocations?: boolean;
@@ -128,7 +156,6 @@ export interface Stage {
       filePath?: string;
       runtime?: {
         functionTimeoutMs?: number;
-        openStandardLibs?: boolean;
         injectObjects?: boolean;
         enableProxy?: boolean;
         traceAllocations?: boolean;
@@ -162,7 +189,6 @@ export interface Stage {
     filePath?: string;
     runtime?: {
       functionTimeoutMs?: number;
-      openStandardLibs?: boolean;
       injectObjects?: boolean;
       enableProxy?: boolean;
       traceAllocations?: boolean;
@@ -344,20 +370,16 @@ export interface PipelineDocument {
   description?: string;
   /** OPTIONAL: Default model for this pipeline run. */
   model?: string;
-  /** OPTIONAL: Multi-model configs for fallback and per-stage model selection. */
-  models?: ModelConfig[];
   /** OPTIONAL: OpenAI-compatible base endpoint for this pipeline run. */
   endpoint?: string;
   /** OPTIONAL: Provider selection. Defaults to openai when omitted. */
   provider?: PipelineProvider;
-  /** OPTIONAL: Structured-output strategy for constrained stages. Defaults to off when omitted. */
+  /** OPTIONAL: Vibes structured-output strategy for constrained stages. Defaults to native. */
   structuredOutputMode?: StructuredOutputMode;
   /** OPTIONAL: Transport-level reasoning protocol. Defaults to off when omitted. */
   reasoningMode?: PipelineReasoningMode;
-  /** OPTIONAL: Completion mode. 'chat' sends messages as arrays, 'text' renders via chat template and sends as prompt string. Defaults to 'chat' when omitted. */
-  completionMode?: CompletionMode;
-  /** OPTIONAL: Chat template configuration for rendering messages. Can be a built-in name ('chatml', 'llama3', 'mistral'), an inline template string, or an object config. */
-  chatTemplate?: string | ChatTemplateSource;
+  /** OPTIONAL: Provider-specific reasoning effort forwarded when stage reasoning is enabled. */
+  reasoningEffort?: string;
   /** OPTIONAL: Environment variable name containing an API key for the endpoint. */
   apiKeyEnv?: string;
   /** OPTIONAL: HTTP-Referer header value for OpenAI-compatible provider attribution. */
@@ -385,7 +407,6 @@ export interface PipelineDocument {
   /** OPTIONAL: Workflow-level default Lua runtime options for lua stages. */
   luaRuntime?: {
     functionTimeoutMs?: number;
-    openStandardLibs?: boolean;
     injectObjects?: boolean;
     enableProxy?: boolean;
     traceAllocations?: boolean;
@@ -436,7 +457,6 @@ function createEmbeddedLuaSchema(hookName: string) {
     filePath: z.string().min(1).optional(),
     runtime: z.object({
       functionTimeoutMs: z.number().int().nonnegative().optional(),
-      openStandardLibs: z.boolean().optional(),
       injectObjects: z.boolean().optional(),
       enableProxy: z.boolean().optional(),
       traceAllocations: z.boolean().optional(),
@@ -493,6 +513,8 @@ export const ConversationRewriteTransformSchema = z.object({
   roleField: z.string().min(1),
   contentField: z.string().min(1),
   targetRoles: z.array(z.string().min(1)).min(1),
+  /** OPTIONAL: Keep only the N turns immediately before the target turn. */
+  priorTurns: z.number().int().min(0).optional(),
   includeOriginalTargetTurn: z.boolean().optional(),
   turnPreprocess: EmbeddedLuaSchema.optional(),
   turnPostprocess: TurnPostprocessEmbeddedLuaSchema.optional(),
@@ -524,7 +546,6 @@ export const WorkflowDelegateSchema = z.object({
 
 export const LuaRuntimeOptionsSchema = z.object({
   functionTimeoutMs: z.number().int().nonnegative().optional(),
-  openStandardLibs: z.boolean().optional(),
   injectObjects: z.boolean().optional(),
   enableProxy: z.boolean().optional(),
   traceAllocations: z.boolean().optional(),
@@ -790,6 +811,17 @@ export const StageRetrySchema = z.object({
   maxAttempts: z.number().int().min(1).optional(),
 }).strict().optional();
 
+export const StagePromptTemplatesSchema = z.object({
+  system: z.string().min(1).optional(),
+  instructions: z.string().min(1).optional(),
+  user: z.string().min(1).optional(),
+}).strict();
+
+export const SyntheticHistoryTurnSchema = z.object({
+  role: z.enum(["system", "user", "assistant"]),
+  content: z.string().min(1),
+}).strict();
+
 const ConstrainPrimitiveValueSchema = z.union([
   z.string(),
   z.number(),
@@ -849,8 +881,16 @@ export const StageSchema = z.object({
   instructions: z.string().min(1),
   system: z.string().optional(),
   rules: StageRulesSchema,
-  history: z.string().optional(),
+  context: z.string().optional(),
+  history: z.array(SyntheticHistoryTurnSchema).min(1).optional(),
   examples: z.array(TurnExampleSchema).optional(),
+  priorTurns: z.number().int().min(0).optional(),
+  exampleCount: z.number().int().min(1).optional(),
+  randomExamples: z.boolean().optional(),
+  exampleSeed: z.number().optional(),
+  promptTemplates: StagePromptTemplatesSchema.optional(),
+  includeHistory: z.boolean().optional(),
+  maxHistoryTokens: z.number().int().min(1).optional(),
   reasoning: z.boolean().optional(),
   mode: z.enum([
     "batch",
@@ -918,6 +958,47 @@ export const StageSchema = z.object({
       path: ["lua"],
     });
   }
+
+  if (value.maxHistoryTokens !== undefined && !value.includeHistory) {
+    ctx.addIssue({
+      code: "custom",
+      message: "maxHistoryTokens requires includeHistory: true",
+      path: ["maxHistoryTokens"],
+    });
+  }
+
+  if (
+    value.includeHistory &&
+    value.transform?.kind === "conversation_rewrite"
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "includeHistory is not supported for conversation_rewrite; source conversation turns already provide history",
+      path: ["includeHistory"],
+    });
+  }
+
+  if (value.includeHistory && (value.mode ?? "batch") === "batch") {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "includeHistory is not supported for batch stages; a batch stage makes a single model call, so there is no prior turn to accumulate",
+      path: ["includeHistory"],
+    });
+  }
+
+  if (
+    value.history !== undefined &&
+    value.transform?.kind === "conversation_rewrite"
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "history is not supported for conversation_rewrite; source conversation turns already provide history",
+      path: ["history"],
+    });
+  }
 });
 
 export const PipelineInputSchema = z.object({
@@ -929,45 +1010,17 @@ export const PipelineInputSchema = z.object({
   remap: InputRemapSchema.optional(),
 }).strict();
 
-export const ChatTemplateSourceSchema: z.ZodType<ChatTemplateSource> = z.discriminatedUnion("source", [
-  z.object({ source: z.literal("inline"), code: z.string().min(1) }).strict(),
-  z.object({ source: z.literal("file"), filePath: z.string().min(1) }).strict(),
-  z.object({ source: z.literal("named"), name: z.string().min(1) }).strict(),
-]);
-
-// ============================================================================
-// Model Config for multi-model / fallback support
-// ============================================================================
-
-export interface ModelConfig {
-  name?: string;
-  model: string;
-  provider?: PipelineProvider;
-  endpoint?: string;
-  apiKeyEnv?: string;
-}
-
-export const ModelConfigSchema = z.object({
-  name: z.string().min(1).optional(),
-  model: z.string().min(1),
-  provider: z.enum(["openai", "ollama"]).optional(),
-  endpoint: z.string().min(1).optional(),
-  apiKeyEnv: z.string().min(1).optional(),
-}).strict();
-
 export const PipelineDocumentSchema = z.object({
   version: z.union([z.string(), z.number()]).optional(),
   name: z.string().optional(),
   description: z.string().optional(),
   model: z.string().min(1).optional(),
-  models: z.array(ModelConfigSchema).optional(),
   endpoint: z.string().min(1).optional(),
   provider: z.enum(["openai", "ollama"]).optional(),
-  structuredOutputMode: z.enum(["object", "json", "json-array", "off"])
+  structuredOutputMode: z.enum(["native", "tool", "prompted"])
     .optional(),
   reasoningMode: z.enum(["off", "think", "openai"]).optional(),
-  completionMode: z.enum(["chat", "text"]).optional(),
-  chatTemplate: z.union([z.string().min(1), ChatTemplateSourceSchema]).optional(),
+  reasoningEffort: z.string().min(1).optional(),
   apiKeyEnv: z.string().min(1).optional(),
   httpReferer: z.string().min(1).optional(),
   xTitle: z.string().min(1).optional(),

@@ -26,6 +26,37 @@ stages:
       Ensure variety in archetypes and affiliations.
       Output only valid JSON.
 
+    constrain:
+      type: array
+      minItems: 10
+      maxItems: 10
+      items:
+        type: object
+        shape:
+          characterId:
+            type: string
+            pattern: "^char-[0-9]{3}$"
+          name:
+            type: string
+          archetype:
+            type: string
+          affiliation:
+            type: string
+          coreMotivation:
+            type: string
+          hiddenSecret:
+            type: string
+          personalityTraits:
+            type: array
+            minItems: 3
+            maxItems: 3
+            items:
+              type: string
+          powerOrSkill:
+            type: string
+          internalConflict:
+            type: string
+
   - name: world_consistency_pass
     mode: iter
     instructions: >
@@ -40,6 +71,33 @@ stages:
 
       Do not change the schema.
       Output only valid JSON.
+
+    constrain:
+      type: object
+      shape:
+        characterId:
+          type: string
+          pattern: "^char-[0-9]{3}$"
+        name:
+          type: string
+        archetype:
+          type: string
+        affiliation:
+          type: string
+        coreMotivation:
+          type: string
+        hiddenSecret:
+          type: string
+        personalityTraits:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: string
+        powerOrSkill:
+          type: string
+        internalConflict:
+          type: string
 
   - name: derive_story_hooks
     mode: iter
@@ -59,6 +117,46 @@ stages:
       Return one JSON object for the current character item with original + derived fields.
       Output only valid JSON.
 
+    constrain:
+      type: object
+      shape:
+        characterId:
+          type: string
+          pattern: "^char-[0-9]{3}$"
+        name:
+          type: string
+        archetype:
+          type: string
+        affiliation:
+          type: string
+        coreMotivation:
+          type: string
+        hiddenSecret:
+          type: string
+        personalityTraits:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: string
+        powerOrSkill:
+          type: string
+        internalConflict:
+          type: string
+        storyHooks:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: string
+        relationshipTensionLevel:
+          type: number
+          min: 0
+          max: 100
+        narrativeRole:
+          type: enum
+          values: ["protagonist", "antagonist", "support", "wildcard"]
+
   - name: finalize_rp_dataset
     mode: iter
     instructions: >
@@ -76,3 +174,56 @@ stages:
 
       Return one JSON object for the current character item.
       Output only valid JSON.
+
+    constrain:
+      type: object
+      shape:
+        characterId:
+          type: string
+          pattern: "^char-[0-9]{3}$"
+        name:
+          type: string
+        archetype:
+          type: string
+        affiliation:
+          type: string
+        coreMotivation:
+          type: string
+        hiddenSecret:
+          type: string
+        personalityTraits:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: string
+        powerOrSkill:
+          type: string
+        internalConflict:
+          type: string
+        storyHooks:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: string
+        relationshipTensionLevel:
+          type: number
+          min: 0
+          max: 100
+        narrativeRole:
+          type: enum
+          values: ["protagonist", "antagonist", "support", "wildcard"]
+        openingScene:
+          type: string
+        dialogueSample:
+          type: string
+        rpConflictTag:
+          type: enum
+          values: [
+            "betrayal",
+            "power struggle",
+            "forbidden magic",
+            "AI uprising",
+            "corporate espionage",
+          ]

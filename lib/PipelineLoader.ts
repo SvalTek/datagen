@@ -31,8 +31,12 @@ export function parsePipelineYaml(yamlText: string): PipelineDocumentInput {
 
   const validated = PipelineDocumentSchema.safeParse(parsed);
   if (!validated.success) {
+    const details = validated.error.issues.map((issue) => {
+      const path = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+      return `${path}${issue.message}`;
+    }).join("; ");
     throw new PipelineValidationError(
-      "Pipeline YAML failed schema validation",
+      `Pipeline YAML failed schema validation: ${details}`,
       {
         cause: validated.error,
       },

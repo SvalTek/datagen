@@ -11,13 +11,12 @@ endpoint: http://localhost:11434/
 #endpoint:  http://192.168.0.100:5001/
 #apiKeyEnv: KOBOLDCPP_API_KEY
 
-structuredOutputMode: object
+structuredOutputMode: native
 repeat: 10
 outputDir: ./examples/outputs
 
 luaRuntime:
   functionTimeoutMs: 2000
-  openStandardLibs: true
   injectObjects: true
   enableProxy: true
   traceAllocations: false
@@ -86,13 +85,13 @@ stages:
       code: |
         local ctx = ...
         local data = ctx.stageInput or {}
-        local actions = Datagen.get(data, "actions", {})
-        Datagen.assert(#actions > 0, "scene_structure.actions must contain at least one action")
+        local actions = Object.get(data, "actions", {})
+        Check.assert(#actions > 0, "scene_structure.actions must contain at least one action")
 
         local chosenIndex = math.random(#actions)
         local chosenAction = actions[chosenIndex]
 
-        local prompt = Datagen.prompt({
+        local prompt = Prompt.join({
           "Your task is to write a single reply for User",
           "The reply should look like what a real player would type in a text adventure or CYOA UI.",
           "Output only the user's reply.",
@@ -101,9 +100,9 @@ stages:
           "Do not write prose. Keep it short. Prefer 1 to 6 words.",
           "Fragments are better than full sentences.",
           "Users are often lazy. Exact or shortened option text is good.",
-          Datagen.textTemplate("Chosen action: {choice}", {
+          Prompt.render("Chosen action: {choice}", {
             choice = chosenAction
-          })
+          }):await()
         })
 
         local syntheticUserTurn = LLM.generate(prompt, {
@@ -111,16 +110,16 @@ stages:
           temperature = 0.5,
           reasoning_mode = "think",
           think = false
-        })
+        }):await()
 
         return {
-          narration = Datagen.get(data, "narration", ""),
+          narration = Object.get(data, "narration", ""),
           actions = actions,
-          tone = Datagen.get(data, "tone", ""),
-          location = Datagen.get(data, "location", ""),
+          tone = Object.get(data, "tone", ""),
+          location = Object.get(data, "location", ""),
           chosenAction = chosenAction,
           chosenIndex = chosenIndex,
-          syntheticUserTurn = Datagen.trim(syntheticUserTurn)
+          syntheticUserTurn = Text.trim(syntheticUserTurn)
         }
     retry:
       enabled: true
@@ -181,15 +180,15 @@ stages:
       source: inline
       code: |
         local ctx = ...
-        local structured = Datagen.get(ctx, "outputsByStage.scene_structure", {})
-        local bridge = Datagen.get(ctx, "outputsByStage.choose_action_bridge", {})
-        local continuation = Datagen.get(ctx, "outputsByStage.assistant_continuation", {})
+        local structured = Object.get(ctx, "outputsByStage.scene_structure", {})
+        local bridge = Object.get(ctx, "outputsByStage.choose_action_bridge", {})
+        local continuation = Object.get(ctx, "outputsByStage.assistant_continuation", {})
 
-        local actions = Datagen.get(structured, "actions", {})
-        local assistantOffer = Datagen.prompt({
-          Datagen.get(structured, "narration", ""),
+        local actions = Object.get(structured, "actions", {})
+        local assistantOffer = Prompt.join({
+          Object.get(structured, "narration", ""),
           "Options:",
-          Datagen.bullets(actions)
+          Prompt.bullets(actions)
         })
 
         return {
@@ -200,19 +199,19 @@ stages:
             },
             {
               from = "user",
-              value = Datagen.get(bridge, "chosenAction", "")
+              value = Object.get(bridge, "chosenAction", "")
             },
             {
               from = "assistant",
-              value = Datagen.get(continuation, "assistantTurn", "")
+              value = Object.get(continuation, "assistantTurn", "")
             }
           },
           generationMeta = {
-            syntheticUserTurn = Datagen.get(bridge, "syntheticUserTurn", ""),
-            chosenAction = Datagen.get(bridge, "chosenAction", ""),
-            chosenIndex = Datagen.get(bridge, "chosenIndex", 0),
-            tone = Datagen.get(bridge, "tone", ""),
-            location = Datagen.get(bridge, "location", "")
+            syntheticUserTurn = Object.get(bridge, "syntheticUserTurn", ""),
+            chosenAction = Object.get(bridge, "chosenAction", ""),
+            chosenIndex = Object.get(bridge, "chosenIndex", 0),
+            tone = Object.get(bridge, "tone", ""),
+            location = Object.get(bridge, "location", "")
           }
         }
     constrain:

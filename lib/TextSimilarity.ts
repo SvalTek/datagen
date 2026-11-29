@@ -48,7 +48,10 @@ export function tokenizeComparableText(value: string): string[] {
   return normalized.split(" ").filter(Boolean);
 }
 
-function computeJaccardSimilarity(tokensA: string[], tokensB: string[]): number {
+function computeJaccardSimilarity(
+  tokensA: string[],
+  tokensB: string[],
+): number {
   if (tokensA.length === 0 && tokensB.length === 0) return 1;
   if (tokensA.length === 0 || tokensB.length === 0) return 0;
 
@@ -101,7 +104,10 @@ function computeDiceSimilarity(valuesA: string[], valuesB: string[]): number {
   return (2 * intersection) / (setA.size + setB.size);
 }
 
-function longestCommonSubsequenceLength(tokensA: string[], tokensB: string[]): number {
+function longestCommonSubsequenceLength(
+  tokensA: string[],
+  tokensB: string[],
+): number {
   if (tokensA.length === 0 || tokensB.length === 0) return 0;
 
   const previous = new Array<number>(tokensB.length + 1).fill(0);
@@ -125,7 +131,10 @@ function longestCommonSubsequenceLength(tokensA: string[], tokensB: string[]): n
   return previous[tokensB.length];
 }
 
-function computeSequenceOverlapSimilarity(tokensA: string[], tokensB: string[]): number {
+function computeSequenceOverlapSimilarity(
+  tokensA: string[],
+  tokensB: string[],
+): number {
   if (tokensA.length === 0 && tokensB.length === 0) return 1;
   if (tokensA.length === 0 || tokensB.length === 0) return 0;
 
@@ -179,7 +188,10 @@ export function calculateTextSimilarity(
   const tokensA = tokenizeComparableText(valueA);
   const tokensB = tokenizeComparableText(valueB);
   const jaccardSimilarity = computeJaccardSimilarity(tokensA, tokensB);
-  const sequenceOverlapSimilarity = computeSequenceOverlapSimilarity(tokensA, tokensB);
+  const sequenceOverlapSimilarity = computeSequenceOverlapSimilarity(
+    tokensA,
+    tokensB,
+  );
   const fastSimilarity = Math.max(jaccardSimilarity, sequenceOverlapSimilarity);
 
   if (mode === "fast") {
@@ -193,7 +205,10 @@ export function calculateTextSimilarity(
     };
   }
 
-  if (fastSimilarity === 1 || (normalizedA.length === 0 && normalizedB.length === 0)) {
+  if (
+    fastSimilarity === 1 ||
+    (normalizedA.length === 0 && normalizedB.length === 0)
+  ) {
     return {
       mode,
       similarity: fastSimilarity,
@@ -216,8 +231,12 @@ export function calculateTextSimilarity(
     buildCharacterTrigrams(normalizedB),
   );
 
-  const contentTokensA = [...new Set(tokensA.filter((token) => !STOPWORDS.has(token)))];
-  const contentTokensB = [...new Set(tokensB.filter((token) => !STOPWORDS.has(token)))];
+  const contentTokensA = [
+    ...new Set(tokensA.filter((token) => !STOPWORDS.has(token))),
+  ];
+  const contentTokensB = [
+    ...new Set(tokensB.filter((token) => !STOPWORDS.has(token))),
+  ];
   let contentRecallSimilarity = fastSimilarity;
   if (contentTokensA.length > 0 || contentTokensB.length > 0) {
     if (contentTokensA.length === 0 || contentTokensB.length === 0) {
@@ -237,12 +256,16 @@ export function calculateTextSimilarity(
     }
   }
 
-  const detailedSimilarity = Math.min(1, Math.max(0,
-    0.35 * fastSimilarity +
-    0.25 * wordBigramDice +
-    0.20 * charTrigramDice +
-    0.20 * contentRecallSimilarity,
-  ));
+  const detailedSimilarity = Math.min(
+    1,
+    Math.max(
+      0,
+      0.35 * fastSimilarity +
+        0.25 * wordBigramDice +
+        0.20 * charTrigramDice +
+        0.20 * contentRecallSimilarity,
+    ),
+  );
 
   return {
     mode,

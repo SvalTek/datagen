@@ -1,0 +1,50 @@
+version: 1
+name: 10-sequential-generated-history
+description: >
+  Generate related synthetic records sequentially while retaining successful
+  Agent turns inside the iter stage.
+
+provider: ollama
+endpoint: http://localhost:11434/
+model: llama3.2:latest
+numCtx: 8192
+outputDir: ./examples/outputs
+
+stages:
+  - id: topics
+    instructions: >
+      Return a JSON array containing three distinct short support-ticket topics.
+      Each item must be an object with a "topic" string.
+    constrain:
+      type: array
+      minItems: 3
+      maxItems: 3
+      items:
+        type: object
+        shape:
+          topic:
+            type: string
+
+  - id: tickets
+    mode: iter
+    dependsOn:
+      - topics
+    includeHistory: true
+    maxHistoryTokens: 4096
+    instructions: >
+      Generate one synthetic support ticket for the current topic. Keep it
+      distinct from tickets produced earlier in this stage.
+    history:
+      - role: user
+        content: Return realistic but fictional support requests.
+      - role: assistant
+        content: I will keep every request fictional and distinct.
+    constrain:
+      type: object
+      shape:
+        topic:
+          type: string
+        subject:
+          type: string
+        body:
+          type: string

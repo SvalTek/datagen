@@ -5,22 +5,21 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import {
-  ChatSession,
   type ChatTransport,
   type ChatTransportPayload,
-} from "../lib/ChatSession.ts";
-import { renderStageField } from "../lib/ChatTemplate.ts";
+  TestLlmExecutor,
+} from "./TestLlmExecutor.ts";
+import { renderStageField } from "../lib/StageTemplate.ts";
 import {
   buildStagePrompt,
   StageExecutionEngine,
-  type StageExecutionResult,
 } from "../lib/StageExecutionEngine.ts";
 import type { StageInput } from "../structures/TaskSchema.ts";
 
-function makeChatSessionFromResponses(
+function makeExecutorFromResponses(
   responses: Array<string | Error>,
   seenPayloads: ChatTransportPayload[],
-): ChatSession {
+): TestLlmExecutor {
   let callIndex = 0;
 
   const transport: ChatTransport = {
@@ -39,7 +38,7 @@ function makeChatSessionFromResponses(
     },
   };
 
-  return new ChatSession("mock-model", {}, transport);
+  return new TestLlmExecutor("mock-model", {}, transport);
 }
 
 function getUserPrompt(payload: ChatTransportPayload): string {
@@ -47,9 +46,15 @@ function getUserPrompt(payload: ChatTransportPayload): string {
   return userMessage?.content ?? "";
 }
 
+function getSystemMessage(payload: ChatTransportPayload): string {
+  return payload.messages.find((message) => message.role === "system")
+    ?.content ??
+    "";
+}
+
 Deno.test("StageExecutionEngine executes stages sequentially and chains prior JSON outputs", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ seed: [1, 2] }),
       JSON.stringify({ refined: true }),
@@ -59,7 +64,7 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
     completionOptions: { temperature: 0, max_tokens: 128 },
   });
 
@@ -68,11 +73,21 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
       name: "seed",
       instructions: "Generate seed data",
       rules: { include: ["valid json"] },
+      constrain: {
+        type: "object",
+        shape: {
+          seed: { type: "array", items: { type: "number" } },
+        },
+      },
     },
     {
       name: "refine",
       instructions: "Refine using previous stage output",
-      history: "Prior stage output should be visible",
+      context: "Prior stage output should be visible",
+      constrain: {
+        type: "object",
+        shape: { refined: { type: "boolean" } },
+      },
     },
   ];
 
@@ -83,17 +98,41 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
   assertEquals(result.outputsByStage.seed, { seed: [1, 2] });
   assertEquals(result.outputsByStage.refine, { refined: true });
 
+  // Static stage blocks (context, examples, rules, instructions) all ride in
+  // the final user turn, ahead of the rendered per-call input.
+  const firstSystem = getSystemMessage(seenPayloads[0]);
+  assertStringIncludes(
+    firstSystem,
+    "You execute one stage of a Datagen dataset-generation workflow.",
+  );
+  assertStringIncludes(
+    firstSystem,
+    "Work only on the current request.",
+  );
   const firstPrompt = getUserPrompt(seenPayloads[0]);
-  assertStringIncludes(firstPrompt, "Instructions:\nGenerate seed data");
+  assertEquals(
+    firstPrompt.indexOf("<rules>") <
+        firstPrompt.indexOf("<instructions>\nGenerate seed data") &&
+      firstPrompt.indexOf("<instructions>\nGenerate seed data") <
+        firstPrompt.indexOf("Initial Context (JSON):"),
+    true,
+  );
+  assertStringIncludes(
+    firstPrompt,
+    "<instructions>\nGenerate seed data\n</instructions>",
+  );
+  assertStringIncludes(firstPrompt, "- valid json");
   assertStringIncludes(firstPrompt, "Initial Context (JSON):");
   assertStringIncludes(firstPrompt, '"dataset": "customers"');
-  assertStringIncludes(firstPrompt, "Output Contract:");
-  assertStringIncludes(firstPrompt, "Respond with JSON only");
 
   const secondPrompt = getUserPrompt(seenPayloads[1]);
   assertStringIncludes(
     secondPrompt,
-    "Instructions:\nRefine using previous stage output",
+    "<context>\nPrior stage output should be visible\n</context>",
+  );
+  assertStringIncludes(
+    secondPrompt,
+    "<instructions>\nRefine using previous stage output\n</instructions>",
   );
   assertStringIncludes(
     secondPrompt,
@@ -105,14 +144,14 @@ Deno.test("StageExecutionEngine executes stages sequentially and chains prior JS
 
 Deno.test("StageExecutionEngine sends stage system as a system message", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ ok: true })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([{
@@ -126,61 +165,43 @@ Deno.test("StageExecutionEngine sends stage system as a system message", async (
     "system",
     "user",
   ]);
-  assertEquals(
-    seenPayloads[0].messages[0].content,
+  const systemMessage = getSystemMessage(seenPayloads[0]);
+  assertStringIncludes(
+    systemMessage,
     "You are a strict JSON reviewer.",
   );
   assertEquals(getUserPrompt(seenPayloads[0]).includes("System:\n"), false);
+  // stage.instructions is a static block: it renders into the final user turn
+  // and never joins the system channel.
   assertStringIncludes(
     getUserPrompt(seenPayloads[0]),
-    "Instructions:\nEmit an object.",
+    "<instructions>\nEmit an object.\n</instructions>",
+  );
+  assertEquals(
+    systemMessage.includes("<instructions>\nEmit an object."),
+    false,
   );
 });
 
-Deno.test("StageExecutionEngine returns structured invalid_json failure when model emits non-JSON", async () => {
+Deno.test("StageExecutionEngine preserves model_call_failed for constrained provider failures", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    ["not-json-output"],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-
-  const stages: StageInput[] = [{ name: "seed", instructions: "Emit object" }];
-  const result: StageExecutionResult = await engine.executeStages(stages);
-
-  assertEquals(result.ok, false);
-  assertEquals(result.traces.length, 1);
-  assertEquals(result.outputsByStage, {});
-  assertExists(result.failedStage);
-  assertEquals(result.failedStage!.stageIdentifier, "seed");
-  assertEquals(result.failedStage!.error.stageIdentifier, "seed");
-  assertEquals(result.failedStage!.error.stageIndex, 0);
-  assertEquals(result.failedStage!.error.kind, "invalid_json");
-  assertEquals(result.failedStage!.error.retryable, true);
-  assertEquals(result.failedStage!.error.rawModelOutput, "not-json-output");
-  assertEquals(result.traces[0].rawModelOutput, "not-json-output");
-  assertEquals(result.traces[0].parsedJsonOutput, undefined);
-});
-
-Deno.test("StageExecutionEngine returns structured model_call_failed failure when chat call throws", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [new Error("upstream unavailable")],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([{
     name: "seed",
     instructions: "Emit object",
+    constrain: {
+      type: "object",
+      shape: { value: { type: "string" } },
+    },
   }]);
 
   assertEquals(result.ok, false);
@@ -198,7 +219,7 @@ Deno.test("StageExecutionEngine returns structured model_call_failed failure whe
 
 Deno.test("StageExecutionEngine validates constrain schema successfully and continues chaining", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ user: { name: "Ada", active: true, score: 42 } }),
       JSON.stringify({ done: true }),
@@ -208,7 +229,7 @@ Deno.test("StageExecutionEngine validates constrain schema successfully and cont
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const stages: StageInput[] = [
@@ -232,6 +253,10 @@ Deno.test("StageExecutionEngine validates constrain schema successfully and cont
     {
       name: "follow-up",
       instructions: "Use prior output",
+      constrain: {
+        type: "object",
+        shape: { done: { type: "boolean" } },
+      },
     },
   ];
 
@@ -250,14 +275,14 @@ Deno.test("StageExecutionEngine validates constrain schema successfully and cont
 
 Deno.test("StageExecutionEngine returns constrain_mismatch failure when parsed JSON violates constrain schema", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ count: "not-a-number" })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -291,7 +316,7 @@ Deno.test("StageExecutionEngine returns constrain_mismatch failure when parsed J
 
 Deno.test("StageExecutionEngine stops chaining when constrain validation fails", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ items: ["x", "y"] }),
       JSON.stringify({ shouldNotRun: true }),
@@ -301,7 +326,7 @@ Deno.test("StageExecutionEngine stops chaining when constrain validation fails",
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -335,14 +360,14 @@ Deno.test("StageExecutionEngine stops chaining when constrain validation fails",
 
 Deno.test("StageExecutionEngine returns constrain_mismatch failure for nested constrain declaration violations", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ user: { name: "Ada", profile: { age: "42" } } })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -372,14 +397,17 @@ Deno.test("StageExecutionEngine returns constrain_mismatch failure for nested co
   assertEquals(result.ok, false);
   assertExists(result.failedStage);
   assertEquals(result.failedStage!.error.kind, "constrain_mismatch");
-  assertStringIncludes(result.failedStage!.error.message, "expected number");
+  assertStringIncludes(
+    result.failedStage!.error.message,
+    "Structured output validation failed",
+  );
   assertEquals(result.failedStage!.error.stageIdentifier, "nested");
   assertEquals(result.failedStage!.error.stageIndex, 0);
 });
 
 Deno.test("StageExecutionEngine supports multi-stage chain with constrain on stage 2", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ seed: [1, 2, 3] }),
       JSON.stringify({ summary: { count: 3 } }),
@@ -389,7 +417,7 @@ Deno.test("StageExecutionEngine supports multi-stage chain with constrain on sta
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
   const result = await engine.executeStages([
     { name: "stage-1", instructions: "Generate seed data" },
@@ -419,14 +447,14 @@ Deno.test("StageExecutionEngine supports multi-stage chain with constrain on sta
 
 Deno.test("StageExecutionEngine normalizes invalid constrain declaration failures", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ values: [1, 2, 3] })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
   const result = await engine.executeStages([
     {
@@ -459,9 +487,9 @@ Deno.test("StageExecutionEngine normalizes invalid constrain declaration failure
   assertEquals(result.failedStage!.error.stageIndex, 0);
 });
 
-Deno.test("StageExecutionEngine clears ChatSession history between executeStages runs", async () => {
+Deno.test("StageExecutionEngine starts each execution with isolated Agent state", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ run: 1 }),
       JSON.stringify({ run: 2 }),
@@ -471,24 +499,28 @@ Deno.test("StageExecutionEngine clears ChatSession history between executeStages
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   await engine.executeStages([{ name: "first", instructions: "Run one" }]);
   await engine.executeStages([{ name: "second", instructions: "Run two" }]);
 
   assertEquals(seenPayloads.length, 2);
-  assertEquals(seenPayloads[0].messages.length, 1);
-  assertEquals(seenPayloads[1].messages.length, 1);
+  assertEquals(seenPayloads[0].messages.length, 2);
+  assertEquals(seenPayloads[1].messages.length, 2);
   assertStringIncludes(
     getUserPrompt(seenPayloads[1]),
-    "Instructions:\nRun two",
+    "<instructions>\nRun two\n</instructions>",
+  );
+  assertEquals(
+    getUserPrompt(seenPayloads[0]).includes("Run two"),
+    false,
   );
 });
 
 Deno.test("StageExecutionEngine isolates sequential batch stages from prior chat history", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ seed: true }),
       JSON.stringify({ refined: true }),
@@ -498,7 +530,7 @@ Deno.test("StageExecutionEngine isolates sequential batch stages from prior chat
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -508,8 +540,8 @@ Deno.test("StageExecutionEngine isolates sequential batch stages from prior chat
 
   assertEquals(result.ok, true);
   assertEquals(seenPayloads.length, 2);
-  assertEquals(seenPayloads[0].messages.length, 1);
-  assertEquals(seenPayloads[1].messages.length, 1);
+  assertEquals(seenPayloads[0].messages.length, 2);
+  assertEquals(seenPayloads[1].messages.length, 2);
   assertStringIncludes(
     getUserPrompt(seenPayloads[1]),
     '"stageIdentifier": "seed"',
@@ -518,7 +550,7 @@ Deno.test("StageExecutionEngine isolates sequential batch stages from prior chat
 
 Deno.test("StageExecutionEngine isolates iter item requests under parallelism", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify([{ id: 1 }, { id: 2 }, { id: 3 }]),
       JSON.stringify({ normalized: 1 }),
@@ -530,30 +562,85 @@ Deno.test("StageExecutionEngine isolates iter item requests under parallelism", 
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
     globalParallelism: 2,
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       name: "normalize",
       mode: "iter",
       parallelism: 2,
       instructions: "Normalize each item",
+      constrain: {
+        type: "object",
+        shape: { normalized: { type: "number" } },
+      },
     },
   ]);
 
   assertEquals(result.ok, true);
   assertEquals(seenPayloads.length, 4);
   for (const payload of seenPayloads.slice(1)) {
-    assertEquals(payload.messages.length, 1);
+    assertEquals(payload.messages.length, 2);
   }
+});
+
+Deno.test("StageExecutionEngine accumulates successful iter Agent history when enabled", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      [
+        JSON.stringify([{ id: 1 }, { id: 2 }]),
+        JSON.stringify({ normalized: 1 }),
+        JSON.stringify({ normalized: 2 }),
+      ],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
+    {
+      name: "normalize",
+      mode: "iter",
+      includeHistory: true,
+      instructions: "Normalize each item",
+      constrain: {
+        type: "object",
+        shape: { normalized: { type: "number" } },
+      },
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(
+    seenPayloads[2].messages.map((message) => message.role),
+    ["system", "user", "assistant", "user"],
+  );
+  assertStringIncludes(seenPayloads[2].messages[1].content, '"id": 1');
+  assertStringIncludes(seenPayloads[2].messages[3].content, '"id": 2');
 });
 
 Deno.test("StageExecutionEngine retries iter items without inheriting prior attempt chat history", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify([{ id: 1 }]),
       "not-json",
@@ -564,31 +651,96 @@ Deno.test("StageExecutionEngine retries iter items without inheriting prior atte
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       name: "repair",
       mode: "iter",
       instructions: "Repair the item",
       retry: { enabled: true, maxAttempts: 2 },
+      constrain: {
+        type: "object",
+        shape: { repaired: { type: "boolean" } },
+      },
     },
   ]);
 
   assertEquals(result.ok, true);
   assertEquals(seenPayloads.length, 3);
-  assertEquals(seenPayloads[2].messages.length, 1);
+  assertEquals(seenPayloads[2].messages.length, 2);
   assertStringIncludes(
     getUserPrompt(seenPayloads[2]),
     "Previous Attempt Failed:",
   );
 });
 
+Deno.test("StageExecutionEngine excludes failed attempts from generated iter history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      [
+        JSON.stringify([{ id: 1 }, { id: 2 }]),
+        "not-json",
+        JSON.stringify({ normalized: 1 }),
+        JSON.stringify({ normalized: 2 }),
+      ],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
+    {
+      name: "normalize",
+      mode: "iter",
+      includeHistory: true,
+      instructions: "Normalize each item",
+      retry: { enabled: true, maxAttempts: 2 },
+      constrain: {
+        type: "object",
+        shape: { normalized: { type: "number" } },
+      },
+    },
+  ]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads[2].messages.length, 2);
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[2]),
+    "Previous Attempt Failed:",
+  );
+  assertEquals(seenPayloads[3].messages.length, 4);
+  assertEquals(
+    seenPayloads[3].messages.some((message) =>
+      message.role === "assistant" && message.content === "not-json"
+    ),
+    false,
+  );
+  assertStringIncludes(seenPayloads[3].messages[1].content, '"id": 1');
+  assertStringIncludes(seenPayloads[3].messages[3].content, '"id": 2');
+});
+
 Deno.test("StageExecutionEngine isolates constrained stages from prior chat history", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ id: 1 }),
       JSON.stringify({ id: 2 }),
@@ -598,7 +750,7 @@ Deno.test("StageExecutionEngine isolates constrained stages from prior chat hist
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const constrain = {
@@ -623,8 +775,8 @@ Deno.test("StageExecutionEngine isolates constrained stages from prior chat hist
 
   assertEquals(result.ok, true);
   assertEquals(seenPayloads.length, 2);
-  assertEquals(seenPayloads[0].messages.length, 1);
-  assertEquals(seenPayloads[1].messages.length, 1);
+  assertEquals(seenPayloads[0].messages.length, 2);
+  assertEquals(seenPayloads[1].messages.length, 2);
 });
 
 Deno.test("StageExecutionEngine applies per-stage reasoning to transport think flag", async () => {
@@ -638,7 +790,7 @@ Deno.test("StageExecutionEngine applies per-stage reasoning to transport think f
       };
     },
   };
-  const session = new ChatSession(
+  const session = new TestLlmExecutor(
     "mock-model",
     { reasoning_mode: "think" },
     transport,
@@ -646,7 +798,7 @@ Deno.test("StageExecutionEngine applies per-stage reasoning to transport think f
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
   const result = await engine.executeStages([
     { name: "stage-1", instructions: "No reasoning" },
@@ -671,7 +823,7 @@ Deno.test("StageExecutionEngine reasoning false overrides inherited true default
       };
     },
   };
-  const session = new ChatSession(
+  const session = new TestLlmExecutor(
     "mock-model",
     { think: true, reasoning_mode: "think" },
     transport,
@@ -679,7 +831,7 @@ Deno.test("StageExecutionEngine reasoning false overrides inherited true default
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
   const result = await engine.executeStages([
     { name: "stage-1", instructions: "Force off", reasoning: false },
@@ -691,93 +843,9 @@ Deno.test("StageExecutionEngine reasoning false overrides inherited true default
   assertEquals(seenPayloads[1].think, true);
 });
 
-Deno.test("StageExecutionEngine accepts JSON wrapped in markdown code fences", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    ['```json\n{"ok":true}\n```'],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-  const result = await engine.executeStages([
-    { name: "fenced-json", instructions: "Return fenced JSON" },
-  ]);
-
-  assertEquals(result.ok, true);
-  assertEquals(result.outputsByStage["fenced-json"], { ok: true });
-});
-
-Deno.test("StageExecutionEngine accepts JSON when response starts with opening json fence only", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    ['```json\n[{"characterId":"char-011"}]'],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-  const result = await engine.executeStages([
-    { name: "fence-open-only", instructions: "Return JSON array" },
-  ]);
-
-  assertEquals(result.ok, true);
-  assertEquals(result.outputsByStage["fence-open-only"], [{
-    characterId: "char-011",
-  }]);
-});
-
-Deno.test("StageExecutionEngine accepts JSON from embedded fenced block with surrounding text", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    ['Here is the data:\n```json\n{"ok":true}\n```\nDone.'],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-  const result = await engine.executeStages([
-    { name: "embedded-fence", instructions: "Return JSON object" },
-  ]);
-
-  assertEquals(result.ok, true);
-  assertEquals(result.outputsByStage["embedded-fence"], { ok: true });
-});
-
-Deno.test("StageExecutionEngine repairs js-style concatenated string literals in json output", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    [`{
-      "content": "<reasoning>Plan</reasoning> Hello" +
-        " there"
-    }`],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-  const result = await engine.executeStages([{
-    name: "concat-json",
-    instructions: "Return JSON object",
-  }]);
-
-  assertEquals(result.ok, true);
-  assertEquals(result.outputsByStage["concat-json"], {
-    content: "<reasoning>Plan</reasoning> Hello there",
-  });
-});
-
 Deno.test("StageExecutionEngine iter mode transforms each previous-array item as single-object input", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify([{ id: 1, value: "a" }, { id: 2, value: "b" }]),
       JSON.stringify({ id: 1, value: "a", normalized: true }),
@@ -788,12 +856,37 @@ Deno.test("StageExecutionEngine iter mode transforms each previous-array item as
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
-    { name: "normalize", mode: "iter", instructions: "Normalize one record" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: {
+            id: { type: "number" },
+            value: { type: "string" },
+          },
+        },
+      },
+    },
+    {
+      name: "normalize",
+      mode: "iter",
+      instructions: "Normalize one record",
+      constrain: {
+        type: "object",
+        shape: {
+          id: { type: "number" },
+          value: { type: "string" },
+          normalized: { type: "boolean" },
+        },
+      },
+    },
   ]);
 
   assertEquals(result.ok, true);
@@ -816,14 +909,14 @@ Deno.test("StageExecutionEngine iter mode transforms each previous-array item as
 
 Deno.test("StageExecutionEngine iter mode fails when previous stage output is not an array", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ not: "array" })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -840,42 +933,9 @@ Deno.test("StageExecutionEngine iter mode fails when previous stage output is no
   );
 });
 
-Deno.test("StageExecutionEngine iter mode requires each item output to be a single object", async () => {
-  const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
-    [
-      JSON.stringify([{ id: 1 }]),
-      JSON.stringify([{ id: 1, normalized: true }]),
-    ],
-    seenPayloads,
-  );
-
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    chatSession: session,
-  });
-
-  const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
-    { name: "normalize", mode: "iter", instructions: "Normalize one record" },
-  ]);
-
-  assertEquals(result.ok, false);
-  assertExists(result.failedStage);
-  assertEquals(result.failedStage!.error.kind, "invalid_json");
-  assertStringIncludes(
-    result.failedStage!.error.message,
-    "Iter item 0 failed:",
-  );
-  assertStringIncludes(
-    result.failedStage!.error.message,
-    "must be a single JSON object",
-  );
-});
-
 Deno.test("StageExecutionEngine record_transform rewrites pipeline input records and accumulates warnings", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       "<reasoning>A</reasoning>\nHello",
       "   ",
@@ -885,7 +945,7 @@ Deno.test("StageExecutionEngine record_transform rewrites pipeline input records
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages(
@@ -936,7 +996,7 @@ Deno.test("StageExecutionEngine record_transform rewrites pipeline input records
 
 Deno.test("StageExecutionEngine record_transform can consume previous stage arrays", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify([
         {
@@ -953,11 +1013,32 @@ Deno.test("StageExecutionEngine record_transform can consume previous stage arra
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: {
+            conversations: {
+              type: "array",
+              items: {
+                type: "object",
+                shape: {
+                  from: { type: "string" },
+                  value: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
     {
       name: "rewrite",
       mode: "record_transform",
@@ -982,7 +1063,7 @@ Deno.test("StageExecutionEngine record_transform can consume previous stage arra
 Deno.test("StageExecutionEngine record_transform fails when required input array is missing", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses([], []),
+    llmExecutor: makeExecutorFromResponses([], []),
   });
 
   const result = await engine.executeStages([
@@ -1011,7 +1092,7 @@ Deno.test("StageExecutionEngine record_transform fails when required input array
 Deno.test("StageExecutionEngine batch validator failure hard-fails stage by default", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ content: "hello" })],
       [],
     ),
@@ -1033,7 +1114,7 @@ Deno.test("StageExecutionEngine batch validator failure hard-fails stage by defa
 Deno.test("StageExecutionEngine batch validator warning mode accumulates warnings and continues", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ content: "hello" }), JSON.stringify({ done: true })],
       [],
     ),
@@ -1043,6 +1124,10 @@ Deno.test("StageExecutionEngine batch validator warning mode accumulates warning
     {
       name: "validate",
       instructions: "Emit object",
+      constrain: {
+        type: "object",
+        shape: { content: { type: "string" } },
+      },
       validate: {
         onFailure: "warn",
         rules: [{ path: "content", kind: "contains", value: "<reasoning>" }],
@@ -1051,6 +1136,10 @@ Deno.test("StageExecutionEngine batch validator warning mode accumulates warning
     {
       name: "follow-up",
       instructions: "Continue",
+      constrain: {
+        type: "object",
+        shape: { done: { type: "boolean" } },
+      },
     },
   ]);
 
@@ -1062,14 +1151,14 @@ Deno.test("StageExecutionEngine batch validator warning mode accumulates warning
 
 Deno.test("StageExecutionEngine batch mode pipeline_input source includes pipeline records in prompt", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ processed: true })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages(
@@ -1092,14 +1181,14 @@ Deno.test("StageExecutionEngine batch mode pipeline_input source includes pipeli
 
 Deno.test("StageExecutionEngine batch mode defaults to pipeline_input for first stage", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ processed: true })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages(
@@ -1119,14 +1208,14 @@ Deno.test("StageExecutionEngine batch mode defaults to pipeline_input for first 
 
 Deno.test("StageExecutionEngine batch mode previous_stage source does not include pipeline records", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ first: true }), JSON.stringify({ second: true })],
     seenPayloads,
   );
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages(
@@ -1153,7 +1242,7 @@ Deno.test("StageExecutionEngine record_transform validator failures keep origina
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ content: "Hello" })],
       seenPayloads,
     ),
@@ -1201,7 +1290,7 @@ Deno.test("StageExecutionEngine record_transform validator failures keep origina
 Deno.test("StageExecutionEngine record_transform fails fast on authorization errors", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [new Error("HTTP 401: Unauthorized")],
       [],
     ),
@@ -1241,7 +1330,7 @@ Deno.test("StageExecutionEngine record_transform fails fast on authorization err
 Deno.test("StageExecutionEngine record_transform preserves non-auth model call warnings", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [new Error("HTTP 429: Too Many Requests")],
       [],
     ),
@@ -1275,11 +1364,11 @@ Deno.test("StageExecutionEngine record_transform preserves non-auth model call w
   assertStringIncludes(result.warnings[0].message, "429");
 });
 
-Deno.test("StageExecutionEngine iter retries after invalid json and succeeds", async () => {
+Deno.test("StageExecutionEngine iter retries after invalid structured output and succeeds", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ id: 1 }]),
         "not-json",
@@ -1290,7 +1379,14 @@ Deno.test("StageExecutionEngine iter retries after invalid json and succeeds", a
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       name: "normalize",
       mode: "iter",
@@ -1298,6 +1394,13 @@ Deno.test("StageExecutionEngine iter retries after invalid json and succeeds", a
       retry: {
         enabled: true,
         maxAttempts: 2,
+      },
+      constrain: {
+        type: "object",
+        shape: {
+          id: { type: "number" },
+          normalized: { type: "boolean" },
+        },
       },
     },
   ]);
@@ -1317,7 +1420,7 @@ Deno.test("StageExecutionEngine iter retries after validator mismatch and succee
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ id: 1 }]),
         JSON.stringify({ normalized: false }),
@@ -1328,7 +1431,14 @@ Deno.test("StageExecutionEngine iter retries after validator mismatch and succee
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       name: "normalize",
       mode: "iter",
@@ -1336,6 +1446,10 @@ Deno.test("StageExecutionEngine iter retries after validator mismatch and succee
       retry: {
         enabled: true,
         maxAttempts: 2,
+      },
+      constrain: {
+        type: "object",
+        shape: { normalized: { type: "boolean" } },
       },
       validate: {
         rules: [{ path: "normalized", kind: "equals", value: true }],
@@ -1358,7 +1472,7 @@ Deno.test("StageExecutionEngine iter retries after validator mismatch and succee
 Deno.test("StageExecutionEngine iter still fails after exhausted retries", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ id: 1 }]),
         "not-json",
@@ -1369,7 +1483,14 @@ Deno.test("StageExecutionEngine iter still fails after exhausted retries", async
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       name: "normalize",
       mode: "iter",
@@ -1378,19 +1499,23 @@ Deno.test("StageExecutionEngine iter still fails after exhausted retries", async
         enabled: true,
         maxAttempts: 2,
       },
+      constrain: {
+        type: "object",
+        shape: { normalized: { type: "boolean" } },
+      },
     },
   ]);
 
   assertEquals(result.ok, false);
   assertExists(result.failedStage);
   assertEquals(result.traces.length, 3);
-  assertEquals(result.failedStage!.error.kind, "invalid_json");
+  assertEquals(result.failedStage!.error.kind, "constrain_mismatch");
 });
 
 Deno.test("StageExecutionEngine iter supports not_equal_to_path comparison validators", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ original: "Hello world" }]),
         JSON.stringify({ original: "Hello world", rewritten: "Hello there" }),
@@ -1400,11 +1525,28 @@ Deno.test("StageExecutionEngine iter supports not_equal_to_path comparison valid
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: { original: { type: "string" } },
+        },
+      },
+    },
     {
       name: "rewrite",
       mode: "iter",
       instructions: "Rewrite one record",
+      constrain: {
+        type: "object",
+        shape: {
+          original: { type: "string" },
+          rewritten: { type: "string" },
+        },
+      },
       validate: {
         rules: [{
           path: "rewritten",
@@ -1425,7 +1567,7 @@ Deno.test("StageExecutionEngine iter supports not_equal_to_path comparison valid
 Deno.test("StageExecutionEngine iter reports ref_missing when ref validators are used without refs", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ content: "Hello there" }]),
         JSON.stringify({ content: "Hello there" }),
@@ -1435,11 +1577,25 @@ Deno.test("StageExecutionEngine iter reports ref_missing when ref validators are
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: { content: { type: "string" } },
+        },
+      },
+    },
     {
       name: "rewrite",
       mode: "iter",
       instructions: "Rewrite one record",
+      constrain: {
+        type: "object",
+        shape: { content: { type: "string" } },
+      },
       validate: {
         rules: [{
           path: "content",
@@ -1463,7 +1619,7 @@ Deno.test("StageExecutionEngine iter reports ref_missing when ref validators are
 Deno.test("StageExecutionEngine iter supports scoped comparison validators", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{
           original: "<reasoning>chain</reasoning> Final answer A",
@@ -1478,11 +1634,28 @@ Deno.test("StageExecutionEngine iter supports scoped comparison validators", asy
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: { original: { type: "string" } },
+        },
+      },
+    },
     {
       name: "rewrite",
       mode: "iter",
       instructions: "Rewrite one record",
+      constrain: {
+        type: "object",
+        shape: {
+          original: { type: "string" },
+          rewritten: { type: "string" },
+        },
+      },
       validate: {
         rules: [{
           path: "rewritten",
@@ -1506,7 +1679,7 @@ Deno.test("StageExecutionEngine iter supports must_change_from_path and retries 
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ original: "Hello world" }]),
         JSON.stringify({ original: "Hello world", rewritten: "Hello world" }),
@@ -1517,7 +1690,17 @@ Deno.test("StageExecutionEngine iter supports must_change_from_path and retries 
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: {
+          type: "object",
+          shape: { original: { type: "string" } },
+        },
+      },
+    },
     {
       name: "rewrite",
       mode: "iter",
@@ -1525,6 +1708,13 @@ Deno.test("StageExecutionEngine iter supports must_change_from_path and retries 
       retry: {
         enabled: true,
         maxAttempts: 2,
+      },
+      constrain: {
+        type: "object",
+        shape: {
+          original: { type: "string" },
+          rewritten: { type: "string" },
+        },
       },
       validate: {
         rules: [{
@@ -1556,7 +1746,7 @@ Deno.test("StageExecutionEngine emits one iter progress event per item", async (
   }> = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         JSON.stringify([{ id: 1 }, { id: 2 }]),
         JSON.stringify({ id: 1, normalized: true }),
@@ -1576,8 +1766,26 @@ Deno.test("StageExecutionEngine emits one iter progress event per item", async (
   });
 
   const result = await engine.executeStages([
-    { name: "seed", instructions: "Emit array" },
-    { name: "normalize", mode: "iter", instructions: "Normalize one item" },
+    {
+      name: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
+    {
+      name: "normalize",
+      mode: "iter",
+      instructions: "Normalize one item",
+      constrain: {
+        type: "object",
+        shape: {
+          id: { type: "number" },
+          normalized: { type: "boolean" },
+        },
+      },
+    },
   ]);
 
   assertEquals(result.ok, true);
@@ -1596,7 +1804,7 @@ Deno.test("StageExecutionEngine emits record_transform progress events with warn
   }> = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         "<reasoning>One</reasoning>\nHello",
         "   ",
@@ -1688,7 +1896,7 @@ Deno.test("StageExecutionEngine emits record_transform progress before all paral
   const engine = new StageExecutionEngine({
     model: "mock-model",
     globalParallelism: 2,
-    chatSession: new ChatSession("mock-model", {}, transport),
+    llmExecutor: new TestLlmExecutor("mock-model", {}, transport),
     progress: {
       onProgress: (event) => {
         progressEvents.push({
@@ -1757,7 +1965,7 @@ Deno.test("StageExecutionEngine emits warnings as they are generated", async () 
   }> = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [
         "<reasoning>One</reasoning>\nHello",
         "   ",
@@ -1846,7 +2054,7 @@ Deno.test("StageExecutionEngine emits record_transform warnings before all paral
   const engine = new StageExecutionEngine({
     model: "mock-model",
     globalParallelism: 2,
-    chatSession: new ChatSession("mock-model", {}, transport),
+    llmExecutor: new TestLlmExecutor("mock-model", {}, transport),
     progress: {
       onWarning: (warning) => {
         seenWarnings.push({
@@ -1934,7 +2142,7 @@ Deno.test("StageExecutionEngine lua mode defaults to previous_stage when depende
   const seenPayloads: ChatTransportPayload[] = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ inputValue: 41 })],
       seenPayloads,
     ),
@@ -1944,6 +2152,10 @@ Deno.test("StageExecutionEngine lua mode defaults to previous_stage when depende
     {
       id: "seed",
       instructions: "Return value",
+      constrain: {
+        type: "object",
+        shape: { inputValue: { type: "number" } },
+      },
     },
     {
       id: "lua_use_previous",
@@ -2010,18 +2222,25 @@ Deno.test("StageExecutionEngine lua mode records script and stage input in trace
   );
 
   try {
-    const session = makeChatSessionFromResponses(
+    const session = makeExecutorFromResponses(
       [JSON.stringify({ inputValue: 9 })],
       [],
     );
     const engine = new StageExecutionEngine({
       model: "mock-model",
       workflowPath,
-      chatSession: session,
+      llmExecutor: session,
     });
 
     const result = await engine.executeStages([
-      { id: "seed", instructions: "Seed" },
+      {
+        id: "seed",
+        instructions: "Seed",
+        constrain: {
+          type: "object",
+          shape: { inputValue: { type: "number" } },
+        },
+      },
       {
         id: "lua_trace",
         mode: "lua",
@@ -2053,7 +2272,7 @@ Deno.test("StageExecutionEngine lua mode records script and stage input in trace
   }
 });
 
-Deno.test("StageExecutionEngine lua mode emits warnings via Datagen global binding", async () => {
+Deno.test("StageExecutionEngine lua mode emits warnings through Diagnostics", async () => {
   const resultWarnings: Array<{ kind: string; message: string }> = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
@@ -2071,7 +2290,7 @@ Deno.test("StageExecutionEngine lua mode emits warnings via Datagen global bindi
     lua: {
       source: "inline",
       code:
-        "Datagen.emitWarning('lua.custom_warning', 'from lua'); return { done = true }",
+        "Diagnostics.warning('lua.custom_warning', 'from lua'); return { done = true }",
     },
   }]);
 
@@ -2081,7 +2300,7 @@ Deno.test("StageExecutionEngine lua mode emits warnings via Datagen global bindi
   assertEquals(resultWarnings[0].message, "from lua");
 });
 
-Deno.test("StageExecutionEngine lua mode emits infos via Datagen global binding", async () => {
+Deno.test("StageExecutionEngine lua mode emits infos through Diagnostics", async () => {
   const resultInfos: Array<{ kind: string; message: string }> = [];
   const engine = new StageExecutionEngine({
     model: "mock-model",
@@ -2099,7 +2318,7 @@ Deno.test("StageExecutionEngine lua mode emits infos via Datagen global binding"
     lua: {
       source: "inline",
       code:
-        "Datagen.emitInfo('lua.fixed_inline_think', 'fixed inline think block'); return { done = true }",
+        "Diagnostics.info('lua.fixed_inline_think', 'fixed inline think block'); return { done = true }",
     },
   }]);
 
@@ -2209,7 +2428,7 @@ Deno.test("StageExecutionEngine lua mode applies constrain and validate to lua o
   });
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen get/has/set/clone helpers", async () => {
+Deno.test("StageExecutionEngine lua mode exposes Object path and clone helpers", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2223,11 +2442,11 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen get/has/set/clone helpe
       code: `
 local ctx = ...
 local source = { nested = { value = 7 }, list = { 1, 2 } }
-local got = Datagen.get(source, "nested.value", -1)
-local hasOk = Datagen.has(source, "nested.value")
-local hasMissing = Datagen.has(source, "nested.missing")
-local changed = Datagen.set(source, "nested.value", 99)
-local cloned = Datagen.clone(source)
+local got = Object.get(source, "nested.value", -1)
+local hasOk = Object.has(source, "nested.value")
+local hasMissing = Object.has(source, "nested.missing")
+local changed = Object.set(source, "nested.value", 99)
+local cloned = Object.clone(source)
 changed.nested.value = 123
 return {
   got = got,
@@ -2236,7 +2455,7 @@ return {
   changed = changed.nested.value,
   cloned = cloned.nested.value,
   original = source.nested.value,
-  fromCtx = Datagen.get(ctx, "stageIdentifier", "missing")
+  fromCtx = Object.get(ctx, "stageIdentifier", "missing")
 }
 `,
     },
@@ -2254,7 +2473,7 @@ return {
   });
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen json and string helpers", async () => {
+Deno.test("StageExecutionEngine lua mode exposes Json and Text helpers", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2266,18 +2485,18 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen json and string helpers
     lua: {
       source: "inline",
       code: `
-local jsonText = Datagen.toJson({ a = 1, b = "x" })
-local parsed = Datagen.fromJson(jsonText, {})
-local fallback = Datagen.fromJson("{broken", { ok = false })
+local jsonText = Json.encode({ a = 1, b = "x" })
+local parsed = Json.decode(jsonText, {})
+local fallback = Json.decode("{broken", { ok = false })
 return {
   jsonText = jsonText,
   parsedA = parsed.a,
   parsedB = parsed.b,
   fallbackOk = fallback.ok,
-  trimmed = Datagen.trim("  hi  "),
-  lowered = Datagen.lower("HeLLo"),
-  uppered = Datagen.upper("HeLLo"),
-  slug = Datagen.slug("Hello, Lua Stage! 2026")
+  trimmed = Text.trim("  hi  "),
+  lowered = Text.lower("HeLLo"),
+  uppered = Text.upper("HeLLo"),
+  slug = Text.slug("Hello, Lua Stage! 2026")
 }
 `,
     },
@@ -2298,7 +2517,7 @@ return {
   assertEquals(output.slug, "hello-lua-stage-2026");
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen textTemplate helper", async () => {
+Deno.test("StageExecutionEngine lua mode exposes async Prompt.render", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2306,13 +2525,13 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen textTemplate helper", a
   const result = await engine.executeStages([{
     id: "lua_utils_template",
     mode: "lua",
-    instructions: "Use textTemplate helper",
+    instructions: "Use Prompt.render",
     lua: {
       source: "inline",
       code: `
-local one = Datagen.textTemplate("Hello, {name}!", { name = "Ada" })
-local two = Datagen.textTemplate("all=\${...}; first=$1; second=$2", {}, "x", 2, true)
-local three = Datagen.textTemplate("\\nline-{v}\\n", { v = 3 })
+local one = Prompt.render("Hello, {name}!", { name = "Ada" }):await()
+local two = Prompt.render("all=\${...}; first=$1; second=$2", {}, "x", 2, true):await()
+local three = Prompt.render("\\nline-{v}\\n", { v = 3 }):await()
 return {
   one = one,
   two = two,
@@ -2330,7 +2549,7 @@ return {
   });
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen regex helpers", async () => {
+Deno.test("StageExecutionEngine lua mode exposes Regex helpers", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2343,12 +2562,12 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen regex helpers", async (
       source: "inline",
       code: `
 local text = "User: Ada Lovelace <ada@example.com>\\nUser: Grace Hopper <grace@example.org>"
-local first = Datagen.regexMatch(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
-local all = Datagen.regexMatches(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
-local replaced = Datagen.regexReplace(text, "<[^>]+>", "<redacted>")
-local split = Datagen.regexSplit("alpha, beta;gamma", "\\\\s*[,;]\\\\s*")
+local first = Regex.match(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
+local all = Regex.matches(text, "User: ([A-Za-z]+) ([A-Za-z]+) <(?<email>[^>]+)>")
+local replaced = Regex.replace(text, "<[^>]+>", "<redacted>")
+local split = Regex.split("alpha, beta;gamma", "\\\\s*[,;]\\\\s*")
 return {
-  hasEmail = Datagen.regexTest(text, "\\\\w+@example\\\\.(com|org)"),
+  hasEmail = Regex.test(text, "\\\\w+@example\\\\.(com|org)"),
   firstValue = first.value,
   firstIndex = first.index,
   firstName = first.captures[1],
@@ -2378,14 +2597,14 @@ return {
   });
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen v2 context and path helpers", async () => {
-  const session = makeChatSessionFromResponses(
+Deno.test("StageExecutionEngine lua mode exposes Stage and Object helpers", async () => {
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ data: { answer: 42 } })],
     [],
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages(
@@ -2393,6 +2612,15 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen v2 context and path hel
       {
         id: "seed",
         instructions: "Return seed object",
+        constrain: {
+          type: "object",
+          shape: {
+            data: {
+              type: "object",
+              shape: { answer: { type: "number" } },
+            },
+          },
+        },
       },
       {
         id: "lua_v2_context",
@@ -2403,27 +2631,27 @@ Deno.test("StageExecutionEngine lua mode exposes Datagen v2 context and path hel
         lua: {
           source: "inline",
           code: `
-local info = Datagen.stageInfo()
-local stageInput = Datagen.stageInput()
-local initial = Datagen.initialContext()
-local outputs = Datagen.outputs()
-local seedOut = Datagen.output("seed")
-local required = Datagen.requirePath(stageInput[1], "payload.value")
-local requiredType = Datagen.requireType(required, "number")
-local requiredArray = Datagen.requireType(Datagen.fromJson("[1,2,3]"), "array")
+local info = Stage.info()
+local stageInput = Stage.input()
+local initial = Stage.initialContext()
+local outputs = Stage.outputs()
+local seedOut = Stage.output("seed")
+local required = Check.requirePath(stageInput[1], "payload.value")
+local requiredType = Check.requireType(required, "number")
+local requiredArray = Check.requireType(Json.decode("[1,2,3]"), "array")
 local base = { nested = { value = 1 } }
-local created = Datagen.setOrCreate(base, "nested.extra.value", "ok")
-local removed = Datagen.delete({ keep = true, nested = { drop = true } }, "nested.drop")
-local merged = Datagen.merge({ a = 1, nested = { left = true } }, { b = 2, nested = { right = true } })
-local picked = Datagen.pick(seedOut, { "data.answer" })
-local omitted = Datagen.omit({ a = 1, b = 2, nested = { keep = true, drop = true } }, { "nested.drop", "b" })
-Datagen.assert(Datagen.getOrThrow(seedOut, "data.answer") == 42, "seed missing")
+local created = Object.setOrCreate(base, "nested.extra.value", "ok")
+local removed = Object.delete({ keep = true, nested = { drop = true } }, "nested.drop")
+local merged = Object.merge({ a = 1, nested = { left = true } }, { b = 2, nested = { right = true } })
+local picked = Object.pick(seedOut, { "data.answer" })
+local omitted = Object.omit({ a = 1, b = 2, nested = { keep = true, drop = true } }, { "nested.drop", "b" })
+Check.assert(Object.getOrThrow(seedOut, "data.answer") == 42, "seed missing")
 return {
   info = info,
-  initialTenant = Datagen.get(initial, "tenant"),
+  initialTenant = Object.get(initial, "tenant"),
   stageInputValue = stageInput[1].payload.value,
-  outputAnswer = Datagen.get(seedOut, "data.answer"),
-  outputsSeen = Datagen.get(outputs, "seed.data.answer"),
+  outputAnswer = Object.get(seedOut, "data.answer"),
+  outputsSeen = Object.get(outputs, "seed.data.answer"),
   requiredType = requiredType,
   requiredArrayCount = #requiredArray,
   created = created,
@@ -2449,7 +2677,6 @@ return {
       scriptPath: null,
       runtime: {
         functionTimeoutMs: 1000,
-        openStandardLibs: false,
         injectObjects: true,
         enableProxy: true,
         traceAllocations: false,
@@ -2469,7 +2696,7 @@ return {
   });
 });
 
-Deno.test("StageExecutionEngine lua mode exposes Datagen v2 collection, text, json, and telemetry helpers", async () => {
+Deno.test("StageExecutionEngine lua mode exposes List, Prompt, Json, and Diagnostics helpers", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2486,37 +2713,37 @@ local rows = {
   { id = "b", team = "support", priority = "low" },
   { id = "c", team = "billing", priority = "low" }
 }
-local ids = Datagen.map(rows, function(item) return item.id end)
-local low = Datagen.filter(rows, function(item) return item.priority == "low" end)
-local joined = Datagen.reduce(ids, "", function(acc, item, index)
+local ids = List.map(rows, function(item) return item.id end)
+local low = List.filter(rows, function(item) return item.priority == "low" end)
+local joined = List.reduce(ids, "", function(acc, item, index)
   if index == 1 then return item end
   return acc .. "," .. item
 end)
-local found = Datagen.find(rows, function(item) return item.team == "billing" end)
-local flattened = Datagen.flatMap({ 1, 2, 3 }, function(item) return { item, item * 10 } end)
-local grouped = Datagen.groupBy(rows, "team")
-local indexed = Datagen.indexBy(rows, "id")
-local plucked = Datagen.pluck(rows, "priority")
-local unique = Datagen.unique({ "a", "a", "b", "b", "c" })
-local compact = Datagen.compact(Datagen.fromJson("[1,null,2,null,3]"))
-local counted = Datagen.countBy(rows, "priority")
-local normalized = Datagen.normalizeWhitespace("  too   much\\nspace\\t")
-local split = Datagen.split("a|b|c", "|")
-local joinedSplit = Datagen.join(split, ":")
-local starts = Datagen.startsWith("datagen", "data")
-local ends = Datagen.endsWith("datagen", "gen")
-local contains = Datagen.contains("datagen", "tag")
-local truncated = Datagen.truncate("abcdefgh", 5)
-local bullets = Datagen.bullets({ "one", "two" })
-local numbered = Datagen.numbered({ "one", "two" })
-local codeFence = Datagen.codeFence("print(1)", "lua")
-local prompt = Datagen.prompt({ "alpha", "", "beta", " gamma " })
-local pretty = Datagen.prettyJson({ ok = true })
-local jsonl = Datagen.toJsonl(rows)
-local parsedJsonl = Datagen.fromJsonl(jsonl)
-Datagen.emitMetric("row_count", #rows)
-Datagen.emitNote("lua.summary", { rowCount = #rows })
-Datagen.emitDebug("lua.grouped", grouped)
+local found = List.find(rows, function(item) return item.team == "billing" end)
+local flattened = List.flatMap({ 1, 2, 3 }, function(item) return { item, item * 10 } end)
+local grouped = List.groupBy(rows, "team")
+local indexed = List.indexBy(rows, "id")
+local plucked = List.pluck(rows, "priority")
+local unique = List.unique({ "a", "a", "b", "b", "c" })
+local compact = List.compact(Json.decode("[1,null,2,null,3]"))
+local counted = List.countBy(rows, "priority")
+local normalized = Text.normalizeWhitespace("  too   much\\nspace\\t")
+local split = Text.split("a|b|c", "|")
+local joinedSplit = Text.join(split, ":")
+local starts = Text.startsWith("datagen", "data")
+local ends = Text.endsWith("datagen", "gen")
+local contains = Text.contains("datagen", "tag")
+local truncated = Text.truncate("abcdefgh", 5)
+local bullets = Prompt.bullets({ "one", "two" })
+local numbered = Prompt.numbered({ "one", "two" })
+local codeFence = Prompt.codeFence("print(1)", "lua")
+local prompt = Prompt.join({ "alpha", "", "beta", " gamma " })
+local pretty = Json.pretty({ ok = true })
+local jsonl = Json.encodeLines(rows)
+local parsedJsonl = Json.decodeLines(jsonl)
+Diagnostics.metric("row_count", #rows)
+Diagnostics.note("lua.summary", { rowCount = #rows })
+Diagnostics.debug("lua.grouped", grouped)
 return {
   ids = ids,
   lowCount = #low,
@@ -2605,7 +2832,7 @@ return {
 
 Deno.test("StageExecutionEngine lua mode exposes LLM.generate and LLM.generateObject bindings", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       "hello from llm",
       JSON.stringify({ ok: true, name: "Ada" }),
@@ -2614,7 +2841,7 @@ Deno.test("StageExecutionEngine lua mode exposes LLM.generate and LLM.generateOb
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([{
@@ -2624,8 +2851,8 @@ Deno.test("StageExecutionEngine lua mode exposes LLM.generate and LLM.generateOb
     lua: {
       source: "inline",
       code: `
-local text = LLM.generate("summarize", { max_tokens = 33, temperature = 0.15, think = true, reasoning_mode = "think" })
-local obj = LLM.generateObject("return object", { max_tokens = 77, temperature = 0.01, think = false, reasoning_mode = "think" })
+local text = LLM.generate("summarize", { max_tokens = 33, temperature = 0.15, think = true, reasoning_mode = "think" }):await()
+local obj = LLM.generateObject("return object", { max_tokens = 77, temperature = 0.01, think = false, reasoning_mode = "think" }):await()
 return {
   text = text,
   obj = obj,
@@ -2644,8 +2871,8 @@ return {
   assertEquals(seenPayloads.length, 2);
   assertStringIncludes(getUserPrompt(seenPayloads[0]), "summarize");
   assertStringIncludes(getUserPrompt(seenPayloads[1]), "return object");
-  assertEquals(seenPayloads[0].messages.length, 1);
-  assertEquals(seenPayloads[1].messages.length, 1);
+  assertEquals(seenPayloads[0].messages.length, 2);
+  assertEquals(seenPayloads[1].messages.length, 2);
   assertEquals(seenPayloads[0].max_tokens, 33);
   assertEquals(seenPayloads[0].temperature, 0.15);
   assertEquals(seenPayloads[0].think, true);
@@ -2654,9 +2881,9 @@ return {
   assertEquals(seenPayloads[1].think, false);
 });
 
-Deno.test("StageExecutionEngine lua mode exposes LLM v2 helpers", async () => {
+Deno.test("StageExecutionEngine lua mode exposes LLM JSON, batch, and retry helpers", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify([1, 2, 3]),
       "first",
@@ -2670,7 +2897,7 @@ Deno.test("StageExecutionEngine lua mode exposes LLM v2 helpers", async () => {
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([{
@@ -2680,10 +2907,10 @@ Deno.test("StageExecutionEngine lua mode exposes LLM v2 helpers", async () => {
     lua: {
       source: "inline",
       code: `
-local jsonValue = LLM.generateJson("json value")
-local many = LLM.generateMany({ "first prompt", "second prompt" })
-local retried = LLM.withRetry("retry prompt", {}, { maxAttempts = 2, backoffMs = 0 })
-local retriedObj = LLM.generateObjectWithRetry("retry object", {}, { maxAttempts = 2, backoffMs = 0 })
+local jsonValue = LLM.generateJson("json value"):await()
+local many = LLM.generateMany({ "first prompt", "second prompt" }):await()
+local retried = LLM.withRetry("retry prompt", {}, { maxAttempts = 2, backoffMs = 0 }):await()
+local retriedObj = LLM.generateObjectWithRetry("retry object", {}, { maxAttempts = 2, backoffMs = 0 }):await()
 return {
   jsonValue = jsonValue,
   many = many,
@@ -2710,11 +2937,146 @@ return {
   assertStringIncludes(getUserPrompt(seenPayloads[5]), "retry object");
   assertStringIncludes(getUserPrompt(seenPayloads[6]), "retry object");
   for (const payload of seenPayloads) {
-    assertEquals(payload.messages.length, 1);
+    assertEquals(payload.messages.length, 2);
   }
 });
 
-Deno.test("StageExecutionEngine lua mode fails when Datagen.emitMetric receives a non-finite number", async () => {
+Deno.test("StageExecutionEngine lua mode optionally accumulates successful LLM history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      ["first answer", "second answer"],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([{
+    id: "lua_history",
+    mode: "lua",
+    instructions: "This descriptive text is rendered in the instructions block",
+    includeHistory: true,
+    lua: {
+      source: "inline",
+      code: `
+local first = LLM.generate("first prompt"):await()
+local second = LLM.generate("second prompt"):await()
+return { first = first, second = second }
+`,
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(
+    seenPayloads[1].messages.map((message) => message.role),
+    ["system", "user", "assistant", "user"],
+  );
+  assertStringIncludes(seenPayloads[0].messages[1].content, "first prompt");
+  assertStringIncludes(seenPayloads[1].messages[1].content, "first prompt");
+  assertEquals(seenPayloads[1].messages[2].content, "first answer");
+  assertStringIncludes(seenPayloads[1].messages[3].content, "second prompt");
+  // The stage description is a static block: it renders into the final user
+  // turn, not the system channel.
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[0]),
+    "<instructions>\nThis descriptive text is rendered in the instructions block",
+  );
+  // The agent contract itself mentions <instructions> in prose, so anchor the
+  // check on the wrapped stage block.
+  assertEquals(
+    getSystemMessage(seenPayloads[0]).includes(
+      "<instructions>\nThis descriptive text",
+    ),
+    false,
+  );
+});
+
+Deno.test("StageExecutionEngine excludes failed Lua helper attempts from generated history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(
+      ["not-json", JSON.stringify({ ok: true }), "after"],
+      seenPayloads,
+    ),
+  });
+
+  const result = await engine.executeStages([{
+    id: "lua_transactional_history",
+    mode: "lua",
+    instructions: "Exercise transactional helper history",
+    includeHistory: true,
+    lua: {
+      source: "inline",
+      code: `
+local parsed = LLM.generateObjectWithRetry(
+  "return object",
+  {},
+  { maxAttempts = 2, backoffMs = 0 }
+):await()
+local after = LLM.generate("after object"):await()
+return { parsed = parsed, after = after }
+`,
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(seenPayloads.length, 3);
+  assertEquals(seenPayloads[0].messages.length, 2);
+  assertEquals(seenPayloads[1].messages.length, 2);
+  assertEquals(seenPayloads[2].messages.length, 4);
+  assertEquals(
+    seenPayloads.slice(1).some((payload) =>
+      payload.messages.some((message) => message.content.includes("not-json"))
+    ),
+    false,
+  );
+  assertEquals(
+    seenPayloads[2].messages[2].content,
+    JSON.stringify({ ok: true }),
+  );
+  assertStringIncludes(seenPayloads[2].messages[3].content, "after object");
+});
+
+Deno.test("StageExecutionEngine lua prompt templates can render stage instructions", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: makeExecutorFromResponses(["templated answer"], seenPayloads),
+  });
+
+  const result = await engine.executeStages([{
+    id: "lua_prompt_template",
+    mode: "lua",
+    instructions: "Lua workflow instructions",
+    promptTemplates: {
+      system: "system: {{ stageInstructions }}",
+      instructions: "instructions: {{ stageInstructions }}",
+      user: "{{ stageInstructions }} :: {{ inputText }}",
+    },
+    lua: {
+      source: "inline",
+      code: `return LLM.generate("runtime prompt"):await()`,
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(result.outputsByStage.lua_prompt_template, "templated answer");
+  assertStringIncludes(
+    seenPayloads[0].messages[0].content,
+    "system: Lua workflow instructions",
+  );
+  assertStringIncludes(
+    seenPayloads[0].messages[0].content,
+    "instructions: Lua workflow instructions",
+  );
+  assertEquals(
+    getUserPrompt(seenPayloads[0]),
+    "Lua workflow instructions :: runtime prompt",
+  );
+});
+
+Deno.test("StageExecutionEngine lua mode fails when Diagnostics.metric receives a non-finite number", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
   });
@@ -2726,7 +3088,7 @@ Deno.test("StageExecutionEngine lua mode fails when Datagen.emitMetric receives 
     lua: {
       source: "inline",
       code: `
-Datagen.emitMetric("broken", 0/0)
+Diagnostics.metric("broken", 0/0)
 return { ok = true }
 `,
     },
@@ -2742,13 +3104,13 @@ return { ok = true }
 });
 
 Deno.test("StageExecutionEngine lua mode reports lua_execution_failed when LLM.generateObject gets non-JSON", async () => {
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     ["not-json"],
     [],
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([{
@@ -2758,7 +3120,7 @@ Deno.test("StageExecutionEngine lua mode reports lua_execution_failed when LLM.g
     lua: {
       source: "inline",
       code: `
-local obj = LLM.generateObject("return object")
+local obj = LLM.generateObject("return object"):await()
 return obj
 `,
     },
@@ -2770,59 +3132,54 @@ return obj
   assertStringIncludes(result.failedStage!.error.message, "not valid JSON");
 });
 
-Deno.test("StageExecutionEngine lua mode applies workflow-level luaRuntime defaults", async () => {
-  const engine = new StageExecutionEngine({
-    model: "mock-model",
-    luaRuntimeDefaults: {
-      openStandardLibs: true,
-    },
-  });
-
+Deno.test("StageExecutionEngine lua mode always enables standard libraries", async () => {
+  const engine = new StageExecutionEngine({ model: "mock-model" });
   const result = await engine.executeStages([{
-    id: "lua_runtime_default",
+    id: "lua_stdlib",
     mode: "lua",
-    instructions:
-      "Use stdlib helper made available by workflow-level runtime defaults",
+    instructions: "Use standard libraries",
     lua: {
       source: "inline",
-      code: "return { kind = type(123) }",
+      code:
+        'return { kind = type(123), joined = table.concat({"a", "b"}, ","), upper = string.upper("hello"), root = _G ~= nil }',
     },
   }]);
-
   assertEquals(result.ok, true);
-  assertEquals(result.outputsByStage.lua_runtime_default, { kind: "number" });
+  assertEquals(result.outputsByStage.lua_stdlib, {
+    kind: "number",
+    joined: "a,b",
+    upper: "HELLO",
+    root: true,
+  });
 });
 
-Deno.test("StageExecutionEngine lua mode lets stage runtime override workflow luaRuntime defaults", async () => {
+Deno.test("StageExecutionEngine lua mode lets stage runtime override workflow defaults", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    luaRuntimeDefaults: {
-      openStandardLibs: true,
-    },
+    luaRuntimeDefaults: { functionTimeoutMs: 2000 },
   });
-
   const result = await engine.executeStages([{
     id: "lua_runtime_override",
     mode: "lua",
-    instructions: "Stage runtime override should disable stdlib",
+    instructions: "Inspect runtime overrides",
     lua: {
       source: "inline",
-      code: "return { kind = type(123) }",
-      runtime: {
-        openStandardLibs: false,
-      },
+      code: "return Stage.info().runtime",
+      runtime: { functionTimeoutMs: 3000 },
     },
   }]);
-
-  assertEquals(result.ok, false);
-  assertExists(result.failedStage);
-  assertEquals(result.failedStage!.error.kind, "lua_execution_failed");
-  assertStringIncludes(result.failedStage!.error.message, "global 'type'");
+  assertEquals(result.ok, true);
+  assertEquals(result.outputsByStage.lua_runtime_override, {
+    functionTimeoutMs: 3000,
+    injectObjects: true,
+    enableProxy: true,
+    traceAllocations: false,
+  });
 });
 
 Deno.test("StageExecutionEngine supports DAG dependencies with fan-out and fan-in", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ seed: true }),
       JSON.stringify({ a: 1 }),
@@ -2834,7 +3191,7 @@ Deno.test("StageExecutionEngine supports DAG dependencies with fan-out and fan-i
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
@@ -2865,17 +3222,24 @@ Deno.test("StageExecutionEngine supports DAG dependencies with fan-out and fan-i
 });
 
 Deno.test("StageExecutionEngine skips conditional stages and blocks dependents", async () => {
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ enabled: false })],
     [],
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
-    { id: "seed", instructions: "Seed data" },
+    {
+      id: "seed",
+      instructions: "Seed data",
+      constrain: {
+        type: "object",
+        shape: { enabled: { type: "boolean" } },
+      },
+    },
     {
       id: "conditional",
       instructions: "Run only when enabled",
@@ -2903,17 +3267,24 @@ Deno.test("StageExecutionEngine skips conditional stages and blocks dependents",
 });
 
 Deno.test("StageExecutionEngine supports any in stage when", async () => {
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [JSON.stringify({ route: "audit" }), JSON.stringify({ ok: true })],
     [],
   );
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const result = await engine.executeStages([
-    { id: "seed", instructions: "Seed data" },
+    {
+      id: "seed",
+      instructions: "Seed data",
+      constrain: {
+        type: "object",
+        shape: { route: { type: "string" } },
+      },
+    },
     {
       id: "conditional",
       instructions: "Run when route is allowed",
@@ -2921,6 +3292,10 @@ Deno.test("StageExecutionEngine supports any in stage when", async () => {
       when: {
         path: "outputsByStage.seed.route",
         any: ["audit", "review"],
+      },
+      constrain: {
+        type: "object",
+        shape: { ok: { type: "boolean" } },
       },
     },
   ]);
@@ -2937,7 +3312,7 @@ Deno.test("StageExecutionEngine supports any in stage when", async () => {
 Deno.test("StageExecutionEngine fails when when.strict is true and path does not exist", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ status: "done" })],
       [],
     ),
@@ -2966,7 +3341,7 @@ Deno.test("StageExecutionEngine fails when when.strict is true and path does not
 Deno.test("StageExecutionEngine silently skips when when.strict is not set and path does not exist", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses(
+    llmExecutor: makeExecutorFromResponses(
       [JSON.stringify({ status: "done" })],
       [],
     ),
@@ -2992,7 +3367,7 @@ Deno.test("StageExecutionEngine silently skips when when.strict is not set and p
 Deno.test("StageExecutionEngine reports dependency cycle failures", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses([], []),
+    llmExecutor: makeExecutorFromResponses([], []),
   });
 
   const result = await engine.executeStages([
@@ -3008,7 +3383,7 @@ Deno.test("StageExecutionEngine reports dependency cycle failures", async () => 
 Deno.test("StageExecutionEngine workflow_delegate maps input and stores delegated output", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses([
+    llmExecutor: makeExecutorFromResponses([
       JSON.stringify({ shouldRun: true }),
     ], []),
     runDelegatedWorkflow: async (request) => {
@@ -3032,6 +3407,7 @@ Deno.test("StageExecutionEngine workflow_delegate maps input and stores delegate
               score: 0.82,
             },
           },
+          llmRunsByStage: {},
           warnings: [],
           stageStatuses: { judge: "executed" },
           dependencyGraph: { judge: [] },
@@ -3044,6 +3420,10 @@ Deno.test("StageExecutionEngine workflow_delegate maps input and stores delegate
     {
       id: "seed",
       instructions: "Seed run flag",
+      constrain: {
+        type: "object",
+        shape: { shouldRun: { type: "boolean" } },
+      },
     },
     {
       id: "delegate_judge",
@@ -3074,7 +3454,7 @@ Deno.test("StageExecutionEngine workflow_delegate maps input and stores delegate
 Deno.test("StageExecutionEngine workflow_delegate onFailure=warn emits warning and returns null output", async () => {
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: makeChatSessionFromResponses([
+    llmExecutor: makeExecutorFromResponses([
       JSON.stringify({ enabled: true }),
     ], []),
     runDelegatedWorkflow: async () => ({
@@ -3088,6 +3468,7 @@ Deno.test("StageExecutionEngine workflow_delegate onFailure=warn emits warning a
         ok: false,
         traces: [],
         outputsByStage: {},
+        llmRunsByStage: {},
         warnings: [],
         stageStatuses: { judge: "blocked" },
         dependencyGraph: { judge: [] },
@@ -3138,7 +3519,11 @@ Deno.test("StageExecutionEngine preserves iter output order under parallelism", 
     async request(payload) {
       seenPayloads.push(payload);
       const userPrompt = getUserPrompt(payload);
-      if (userPrompt.includes("Emit array")) {
+      if (
+        payload.messages.some((message) =>
+          message.content.includes("Emit array")
+        )
+      ) {
         return {
           choices: [{
             message: {
@@ -3160,20 +3545,34 @@ Deno.test("StageExecutionEngine preserves iter output order under parallelism", 
     },
   };
 
-  const session = new ChatSession("mock-model", {}, transport);
+  const session = new TestLlmExecutor("mock-model", {}, transport);
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
     globalParallelism: 3,
   });
 
   const result = await engine.executeStages([
-    { id: "seed", instructions: "Emit array" },
+    {
+      id: "seed",
+      instructions: "Emit array",
+      constrain: {
+        type: "array",
+        items: { type: "object", shape: { id: { type: "number" } } },
+      },
+    },
     {
       id: "normalize",
       mode: "iter",
       instructions: "Normalize item",
       parallelism: 3,
+      constrain: {
+        type: "object",
+        shape: {
+          id: { type: "number" },
+          normalized: { type: "boolean" },
+        },
+      },
     },
   ]);
 
@@ -3185,7 +3584,7 @@ Deno.test("StageExecutionEngine preserves iter output order under parallelism", 
   ]);
 });
 
-Deno.test("buildStagePrompt renders {{ initialContext.field }} in instructions", async () => {
+Deno.test("buildStagePrompt labels initial context independently from instructions", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-test",
@@ -3196,11 +3595,11 @@ Deno.test("buildStagePrompt renders {{ initialContext.field }} in instructions",
       priorStageOutputs: [],
     },
   );
-  assertStringIncludes(prompt, "Process region: EU");
-  assertStringIncludes(prompt, "Instructions:\nProcess region: EU");
+  assertStringIncludes(prompt, '"region": "EU"');
+  assertEquals(prompt.includes("Process region"), false);
 });
 
-Deno.test("buildStagePrompt renders {{ outputsByStage.field }} in instructions", async () => {
+Deno.test("buildStagePrompt labels dependency outputs", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-test",
@@ -3214,10 +3613,10 @@ Deno.test("buildStagePrompt renders {{ outputsByStage.field }} in instructions",
       ],
     },
   );
-  assertStringIncludes(prompt, "Refine based on count: 42");
+  assertStringIncludes(prompt, '"totalRecords": 42');
 });
 
-Deno.test("buildStagePrompt renders {{ currentIterItem.field }} in instructions", async () => {
+Deno.test("buildStagePrompt labels the current iter item", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-test",
@@ -3229,10 +3628,10 @@ Deno.test("buildStagePrompt renders {{ currentIterItem.field }} in instructions"
       currentIterItem: { name: "Alice", age: 30 },
     },
   );
-  assertStringIncludes(prompt, "Normalize item: Alice");
+  assertStringIncludes(prompt, '"name": "Alice"');
 });
 
-Deno.test("buildStagePrompt renders {{ pipelineInputRecords }} in instructions", async () => {
+Deno.test("buildStagePrompt labels pipeline input records", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-test",
@@ -3244,10 +3643,10 @@ Deno.test("buildStagePrompt renders {{ pipelineInputRecords }} in instructions",
       pipelineInputRecords: [{ id: 1 }, { id: 2 }],
     },
   );
-  assertStringIncludes(prompt, "Input count: 2");
+  assertStringIncludes(prompt, "Pipeline Input Records (JSON):");
 });
 
-Deno.test("buildStagePrompt keeps plain instructions unchanged (backward compat)", async () => {
+Deno.test("buildStagePrompt keeps instructions out of request context", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "plain",
@@ -3258,7 +3657,7 @@ Deno.test("buildStagePrompt keeps plain instructions unchanged (backward compat)
       priorStageOutputs: [],
     },
   );
-  assertEquals(prompt.includes("Generate seed data"), true);
+  assertEquals(prompt.includes("Generate seed data"), false);
   assertEquals(prompt.includes("{{"), false);
 });
 
@@ -3273,7 +3672,7 @@ Deno.test("renderStageField renders system-like field as template", async () => 
   assertEquals(rendered, "You are a compliance specialist");
 });
 
-Deno.test("buildStagePrompt renders rules include/exclude as templates", async () => {
+Deno.test("buildStagePrompt keeps rules out of request context", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-rules",
@@ -3288,28 +3687,11 @@ Deno.test("buildStagePrompt renders rules include/exclude as templates", async (
       priorStageOutputs: [],
     },
   );
-  assertStringIncludes(prompt, "Focus on accuracy");
-  assertStringIncludes(prompt, "Avoid hallucinations");
+  assertEquals(prompt.includes("Focus on accuracy"), false);
+  assertEquals(prompt.includes("Avoid hallucinations"), false);
 });
 
-Deno.test("buildStagePrompt renders history field as template", async () => {
-  const prompt = await buildStagePrompt(
-    {
-      name: "template-history",
-      instructions: "Generate data",
-      history: "Previous stage: {{ outputsByStage.seed.status }}",
-    },
-    {
-      initialContext: {},
-      priorStageOutputs: [
-        { stageIdentifier: "seed", output: { status: "complete" } },
-      ],
-    },
-  );
-  assertStringIncludes(prompt, "Previous stage: complete");
-});
-
-Deno.test("buildStagePrompt missing template variable renders empty string gracefully", async () => {
+Deno.test("buildStagePrompt does not mix missing instruction templates into context", async () => {
   const prompt = await buildStagePrompt(
     {
       name: "template-missing",
@@ -3320,12 +3702,12 @@ Deno.test("buildStagePrompt missing template variable renders empty string grace
       priorStageOutputs: [],
     },
   );
-  assertStringIncludes(prompt, "Value:");
+  assertEquals(prompt.includes("Value:"), false);
 });
 
 Deno.test("StageExecutionEngine executes stages with template instructions using outputsByStage", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
-  const session = makeChatSessionFromResponses(
+  const session = makeExecutorFromResponses(
     [
       JSON.stringify({ items: ["a", "b"] }),
       JSON.stringify({ result: "refined" }),
@@ -3335,18 +3717,26 @@ Deno.test("StageExecutionEngine executes stages with template instructions using
 
   const engine = new StageExecutionEngine({
     model: "mock-model",
-    chatSession: session,
+    llmExecutor: session,
   });
 
   const stages: StageInput[] = [
     {
       name: "seed",
       instructions: "Generate items for {{ initialContext.type }}",
+      constrain: {
+        type: "object",
+        shape: { items: { type: "array", items: { type: "string" } } },
+      },
     },
     {
       name: "refine",
       instructions:
         "Refine {{ outputsByStage.seed.items | length }} items with {{ initialContext.quality }}",
+      constrain: {
+        type: "object",
+        shape: { result: { type: "string" } },
+      },
     },
   ];
 
@@ -3356,8 +3746,70 @@ Deno.test("StageExecutionEngine executes stages with template instructions using
   });
 
   assertEquals(result.ok, true);
-  const firstPrompt = getUserPrompt(seenPayloads[0]);
-  assertStringIncludes(firstPrompt, "Generate items for test");
-  const secondPrompt = getUserPrompt(seenPayloads[1]);
-  assertStringIncludes(secondPrompt, "Refine 2 items with high");
+  // stage.instructions renders as a template into the final user turn.
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[0]),
+    "<instructions>\nGenerate items for test\n</instructions>",
+  );
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[1]),
+    "<instructions>\nRefine 2 items with high\n</instructions>",
+  );
+});
+
+Deno.test("StageExecutionEngine exposes ordered LLM metadata to templates and Lua", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const executor = makeExecutorFromResponses(
+    [
+      JSON.stringify({ seeded: true }),
+      JSON.stringify({ observed: true }),
+    ],
+    seenPayloads,
+  );
+  const engine = new StageExecutionEngine({
+    model: "mock-model",
+    llmExecutor: executor,
+  });
+
+  const result = await engine.executeStages([{
+    id: "seed",
+    instructions: "Generate seed",
+  }, {
+    id: "metadata_template",
+    dependsOn: ["seed"],
+    instructions:
+      "Observe {{ llmRunsByStage.seed.totals.requests }} completed request",
+  }, {
+    id: "metadata_lua",
+    mode: "lua",
+    dependsOn: ["metadata_template"],
+    when: {
+      path: "llmRunsByStage.seed.totals.requests",
+      equals: 1,
+    },
+    instructions: "Read prior LLM metadata",
+    lua: {
+      source: "inline",
+      code: `
+local ctx = ...
+return {
+  requests = Object.get(ctx, "llmRunsByStage.seed.totals.requests", -1),
+  agent = Object.get(ctx, "llmRunsByStage.seed.last.agent", "missing")
+}
+`,
+    },
+  }]);
+
+  assertEquals(result.ok, true);
+  assertEquals(result.llmRunsByStage?.seed.runs.length, 1);
+  assertEquals(result.llmRunsByStage?.seed.totals.requests, 1);
+  // The metadata-derived instruction renders into the final user turn.
+  assertStringIncludes(
+    getUserPrompt(seenPayloads[1]),
+    "<instructions>\nObserve 1 completed request\n</instructions>",
+  );
+  assertEquals(result.outputsByStage.metadata_lua, {
+    requests: 1,
+    agent: "stage-generation",
+  });
 });

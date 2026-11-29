@@ -9,7 +9,7 @@
 --   local ctx = ...
 --
 --   ---@type DatagenConversationTurn
---   local turn = Datagen.clone(ctx.turn)
+--   local turn = Object.clone(ctx.turn)
 --
 -- This file only provides editor metadata. It is not executed by Datagen.
 
@@ -39,8 +39,6 @@
 ---These reflect the effective values after defaults and overrides are merged.
 ---@class DatagenLuaRuntimeInfo
 ---@field functionTimeoutMs integer
----True when Lua standard library globals such as `string`, `table`, and `math` are available.
----@field openStandardLibs boolean
 ---True when Datagen injects JS/JSON objects directly into the Lua runtime.
 ---@field injectObjects boolean
 ---True when the bridge proxy layer is enabled for JS/Lua interop.
@@ -168,7 +166,7 @@
 ---Predicate callback used by Datagen collection helpers.
 ---Return truthy to keep the current item.
 ---@alias DatagenPredicateCallback fun(item:any, index:integer, values:any[]): boolean
----Reducer callback used by `Datagen.reduce`.
+---Reducer callback used by `List.reduce`.
 ---@alias DatagenReducerCallback fun(acc:any, item:any, index:integer, values:any[]): any
 ---Either a dot-path string or a selector callback used by grouping/indexing helpers.
 ---@alias DatagenKeySelector string|fun(item:any, index:integer, values:any[]): any
@@ -189,47 +187,58 @@
 ---@class DatagenLLMBindings
 ---Generate plain text with the current workflow model.
 ---Use this when you want raw text and will parse or post-process it yourself.
----@field generate fun(prompt:string, options?:DatagenLLMOptions): string
+---@field generate fun(prompt:string, options?:DatagenLLMOptions): DatagenPromise<string>
 ---Generate and parse a JSON object.
 ---Throws if the model output is not valid JSON or is not an object.
----@field generateObject fun(prompt:string, options?:DatagenLLMOptions): table<string, any>
+---@field generateObject fun(prompt:string, options?:DatagenLLMOptions): DatagenPromise<table<string, any>>
 ---Generate and parse any JSON value, including arrays, primitives, or null.
----@field generateJson fun(prompt:string, options?:DatagenLLMOptions): any
+---@field generateJson fun(prompt:string, options?:DatagenLLMOptions): DatagenPromise<any>
 ---Run multiple prompts sequentially and return text outputs in matching order.
 ---Useful for deterministic small-batch orchestration inside Lua.
----@field generateMany fun(prompts:string[], options?:DatagenLLMOptions): string[]
+---@field generateMany fun(prompts:string[], options?:DatagenLLMOptions): DatagenPromise<string[]>
 ---Generate plain text with simple retry behavior for transient failures.
 ---Retries local helper/model-call failures only; it does not change workflow-level retry policy.
----@field withRetry fun(prompt:string, options?:DatagenLLMOptions, retry?:DatagenLLMRetryOptions): string
+---@field withRetry fun(prompt:string, options?:DatagenLLMOptions, retry?:DatagenLLMRetryOptions): DatagenPromise<string>
 ---Generate a JSON object with simple retry behavior for transient failures.
 ---Still enforces the "must be a JSON object" contract on every attempt.
----@field generateObjectWithRetry fun(prompt:string, options?:DatagenLLMOptions, retry?:DatagenLLMRetryOptions): table<string, any>
+---@field generateObjectWithRetry fun(prompt:string, options?:DatagenLLMOptions, retry?:DatagenLLMRetryOptions): DatagenPromise<table<string, any>>
 
----Primary Datagen helper table injected into Lua stages and turn hooks.
----This is the main API surface for trace telemetry, object shaping, collections,
----JSON helpers, string helpers, and prompt construction.
----@class DatagenBindings
----Compatibility alias for the global `LLM` table.
----@field LLM DatagenLLMBindings
+
+---Promise returned by asynchronous bindings. Resolve it with `:await()`.
+---@class DatagenPromise<T>
+---@field await fun(self:DatagenPromise<T>): T
+
+---Wrap a Lua callback that needs to await when invoked from JavaScript.
+---@generic T
+---@param callback fun(...:any): T
+---@return fun(...:any): DatagenPromise<T>
+function async(callback) end
+
+---@class DatagenDiagnosticsBindings
 ---Emit a non-fatal warning into the current run report.
 ---Warnings are also surfaced in warning-oriented console modes.
 ---Use this when the stage can continue but you want the run report to highlight an issue.
----@field emitWarning fun(kind:string, message:any)
+---@field warning fun(kind:string, message:any)
 ---Emit a non-warning informational event into the current stage trace/report entry.
 ---Info events may also be surfaced in human-readable console modes without increasing warning counts.
----@field emitInfo fun(kind:string, message:any)
+---@field info fun(kind:string, message:any)
 ---Emit a numeric metric on the current Lua stage trace/report entry.
 ---Use metrics for counters, scores, or quantities you want to inspect in traces and reports.
----@field emitMetric fun(name:string, value:number)
+---@field metric fun(name:string, value:number)
 ---Emit structured note data on the current Lua stage trace/report entry.
 ---Use notes for informative structured breadcrumbs such as selection summaries or decisions.
----@field emitNote fun(kind:string, value:any)
+---@field note fun(kind:string, value:any)
 ---Emit structured debug data on the current Lua stage trace/report entry.
 ---Use debug entries for richer ad-hoc inspection data during development.
----@field emitDebug fun(label:string, value:any)
+---@field debug fun(label:string, value:any)
+
+---@type DatagenDiagnosticsBindings
+Diagnostics = Diagnostics
+
+---@class DatagenStageBindings
 ---Return the current resolved stage input.
 ---Equivalent to reading `ctx.stageInput`, but convenient when you do not want to thread `ctx`.
----@field stageInput fun(): any
+---@field input fun(): any
 ---Return the initial context supplied to the workflow, if any.
 ---@field initialContext fun(): any
 ---Return the output of a previous stage by stage id/key.
@@ -238,7 +247,12 @@
 ---Return the full map of outputs keyed by prior stage id/key.
 ---@field outputs fun(): table<string, any>
 ---Return metadata about the current Lua stage and runtime config.
----@field stageInfo fun(): DatagenLuaStageInfo
+---@field info fun(): DatagenLuaStageInfo
+
+---@type DatagenStageBindings
+Stage = Stage
+
+---@class DatagenCheckBindings
 ---Throw if `condition` is falsy. Useful for explicit stage assertions.
 ---@field assert fun(condition:any, message?:string): true
 ---Always throw an error with the provided message.
@@ -251,6 +265,11 @@
 ---Require that `value` matches a Lua/JSON type name.
 ---Helpful for defensive stage logic when input shape matters.
 ---@field requireType fun(value:any, expectedType:DatagenTypeName, message?:string): any
+
+---@type DatagenCheckBindings
+Check = Check
+
+---@class DatagenObjectBindings
 ---Safe dot-path lookup. Returns `defaultValue` if the path is missing.
 ---Use this instead of nested table checks when reading JSON-like objects.
 ---@field get fun(root:any, path:string, defaultValue?:any): any
@@ -274,6 +293,11 @@
 ---@field omit fun(root:any, paths:string[]): any
 ---Deep clone a value using Datagen's runtime-safe clone behavior.
 ---@field clone fun(value:any): any
+
+---@type DatagenObjectBindings
+Object = Object
+
+---@class DatagenListBindings
 ---Map over a Lua array-like table. Callback index is 1-based.
 ---@field map fun(list:any[], fn:DatagenListCallback): any[]
 ---Filter a Lua array-like table. Callback index is 1-based.
@@ -298,16 +322,26 @@
 ---@field compact fun(list:any[]): any[]
 ---Count list items by a path or key-selector callback.
 ---@field countBy fun(list:any[], keyOrFn:DatagenKeySelector): table<string, integer>
+
+---@type DatagenListBindings
+List = List
+
+---@class DatagenJsonBindings
 ---Serialize a value to compact JSON.
----@field toJson fun(value:any): string
+---@field encode fun(value:any): string
 ---Serialize a value to pretty-printed JSON.
----@field prettyJson fun(value:any): string
+---@field pretty fun(value:any): string
 ---Serialize a list to JSONL, one item per line.
----@field toJsonl fun(list:any[]): string
+---@field encodeLines fun(list:any[]): string
 ---Parse JSON, returning `defaultValue` on parse failure.
----@field fromJson fun(text:string, defaultValue?:any): any
+---@field decode fun(text:string, defaultValue?:any): any
 ---Parse JSONL text into an array of decoded values.
----@field fromJsonl fun(text:string): any[]
+---@field decodeLines fun(text:string): any[]
+
+---@type DatagenJsonBindings
+Json = Json
+
+---@class DatagenTextBindings
 ---Trim leading and trailing whitespace.
 ---@field trim fun(value:any): string
 ---Lowercase a stringified value.
@@ -332,20 +366,30 @@
 ---@field contains fun(value:any, needle:any): boolean
 ---Truncate text to `maxLen`, appending `suffix` if needed.
 ---@field truncate fun(value:any, maxLen:integer, suffix?:string): string
+
+---@type DatagenTextBindings
+Text = Text
+
+---@class DatagenRegexBindings
 ---Return true if JavaScript RegExp `pattern` matches the stringified value.
 ---`flags` uses JavaScript RegExp flags such as "i", "m", "s", and "u".
----@field regexTest fun(value:any, pattern:string, flags?:DatagenRegexFlags): boolean
+---@field test fun(value:any, pattern:string, flags?:DatagenRegexFlags): boolean
 ---Return the first JavaScript RegExp match, including positional and named captures, or `nil`.
----@field regexMatch fun(value:any, pattern:string, flags?:DatagenRegexFlags): DatagenRegexMatch|nil
+---@field match fun(value:any, pattern:string, flags?:DatagenRegexFlags): DatagenRegexMatch|nil
 ---Return all JavaScript RegExp matches. The global flag is applied automatically.
----@field regexMatches fun(value:any, pattern:string, flags?:DatagenRegexFlags): DatagenRegexMatch[]
+---@field matches fun(value:any, pattern:string, flags?:DatagenRegexFlags): DatagenRegexMatch[]
 ---Replace JavaScript RegExp matches with `replacement`. The global flag is applied automatically.
----@field regexReplace fun(value:any, pattern:string, replacement:any, flags?:DatagenRegexFlags): string
+---@field replace fun(value:any, pattern:string, replacement:any, flags?:DatagenRegexFlags): string
 ---Split text by JavaScript RegExp `pattern`.
----@field regexSplit fun(value:any, pattern:string, flags?:DatagenRegexFlags): string[]
+---@field split fun(value:any, pattern:string, flags?:DatagenRegexFlags): string[]
+
+---@type DatagenRegexBindings
+Regex = Regex
+
+---@class DatagenPromptBindings
 ---Render a simple template with named placeholders (`{name}`) and positional placeholders (`$1`, `${...}`).
 ---Use this for concise prompt composition inside Lua.
----@field textTemplate fun(template:any, args?:table<string, any>, ...:any): string
+---@field render fun(template:any, args?:table<string, any>, ...:any): DatagenPromise<string>
 ---Format a list as markdown bullet lines.
 ---@field bullets fun(list:any[]): string
 ---Format a list as markdown numbered lines.
@@ -354,10 +398,10 @@
 ---@field codeFence fun(text:any, lang?:string): string
 ---Join non-empty prompt parts with blank lines.
 ---Useful for building readable multi-part prompts without manual newline handling.
----@field prompt fun(parts:any[]): string
+---@field join fun(parts:any[]): string
 
----@type DatagenBindings
-Datagen = Datagen
+---@type DatagenPromptBindings
+Prompt = Prompt
 
 ---@type DatagenLLMBindings
 LLM = LLM

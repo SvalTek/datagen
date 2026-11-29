@@ -2,6 +2,22 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { relative } from "@std/path";
 import { executeWorkflowFile } from "../lib/WorkflowRuntime.ts";
 
+function collectObjectKeys(
+  value: unknown,
+  keys = new Set<string>(),
+): Set<string> {
+  if (!value || typeof value !== "object") return keys;
+  if (Array.isArray(value)) {
+    for (const item of value) collectObjectKeys(item, keys);
+    return keys;
+  }
+  for (const [key, child] of Object.entries(value)) {
+    keys.add(key);
+    collectObjectKeys(child, keys);
+  }
+  return keys;
+}
+
 function startLocalServer(
   handler: (req: Request) => Response | Promise<Response>,
 ): { baseUrl: string; close: () => Promise<void> } {
@@ -110,6 +126,7 @@ Deno.test({
             message: {
               content: JSON.stringify({ records: [{ id: 1 }] }),
             },
+            finish_reason: "stop",
           },
         ],
       });
@@ -130,6 +147,16 @@ outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
     instructions: Generate one record
+    constrain:
+      type: object
+      shape:
+        records:
+          type: array
+          items:
+            type: object
+            shape:
+              id:
+                type: number
 `,
       );
 
@@ -140,6 +167,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -237,6 +265,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -275,6 +304,7 @@ Deno.test({
         "run",
         "--allow-read",
         "--allow-env",
+        "--allow-sys=hostname",
         "main.ts",
         "--top-k",
         "-1",
@@ -294,6 +324,168 @@ Deno.test({
 
 Deno.test({
   name:
+    "main.ts rejects generated history when CLI parallelism is greater than one",
+  permissions: { read: true, write: true, run: true, env: true },
+  async fn() {
+    const pipelinePath = await Deno.makeTempFile({
+      suffix: ".pipeline.yaml",
+    });
+    const reportPath = await Deno.makeTempFile({ suffix: ".report.json" });
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: invalid-history-parallelism
+model: test-model
+stages:
+  - name: generate
+    mode: iter
+    instructions: Generate sequentially
+    includeHistory: true
+    parallelism: 2
+`,
+      );
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "-A",
+          "main.ts",
+          pipelinePath,
+          "--parallelism",
+          "2",
+          "--out",
+          reportPath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      assertEquals(output.code, 2);
+      const report = JSON.parse(await Deno.readTextFile(reportPath));
+      assertEquals(report.errorType, "PipelineValidationError");
+      assertStringIncludes(
+        report.error.message,
+        "includeHistory requires sequential execution",
+      );
+    } finally {
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(reportPath).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "main.ts allows a high CLI parallelism cap for sequential generated history",
+  permissions: { read: true, write: true, run: true, env: true },
+  async fn() {
+    const pipelinePath = await Deno.makeTempFile({
+      suffix: ".pipeline.yaml",
+    });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-history-cap-",
+    });
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: valid-history-parallelism-cap
+model: test-model
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - name: sequential_lua
+    mode: lua
+    instructions: Run sequentially
+    includeHistory: true
+    lua:
+      source: inline
+      code: return { ok = true }
+`,
+      );
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "-A",
+          "main.ts",
+          pipelinePath,
+          "--parallelism",
+          "8",
+          "--console",
+          "quiet",
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      assertEquals(output.code, 0);
+    } finally {
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name: "main.ts rejects synthetic stage history for conversation_rewrite",
+  permissions: { read: true, write: true, run: true, env: true },
+  async fn() {
+    const pipelinePath = await Deno.makeTempFile({
+      suffix: ".pipeline.yaml",
+    });
+    const reportPath = await Deno.makeTempFile({ suffix: ".report.json" });
+    try {
+      await Deno.writeTextFile(
+        pipelinePath,
+        `
+name: invalid-rewrite-history
+model: test-model
+input:
+  path: unused.jsonl
+  format: jsonl
+stages:
+  - name: rewrite
+    mode: record_transform
+    instructions: Rewrite the target
+    history:
+      - role: system
+        content: Synthetic rewrite context
+    transform:
+      kind: conversation_rewrite
+      conversationsPath: conversations
+      roleField: from
+      contentField: value
+      targetRoles: [gpt]
+`,
+      );
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "-A",
+          "main.ts",
+          pipelinePath,
+          "--out",
+          reportPath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      assertEquals(output.code, 2);
+      const report = JSON.parse(await Deno.readTextFile(reportPath));
+      assertEquals(report.errorType, "PipelineValidationError");
+      assertStringIncludes(
+        report.error.message,
+        "history is not supported for conversation_rewrite",
+      );
+    } finally {
+      await Deno.remove(pipelinePath).catch(() => {});
+      await Deno.remove(reportPath).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
     "main.ts repeats non-streaming workflows and appends each final output to JSONL",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
@@ -306,6 +498,7 @@ Deno.test({
             message: {
               content: JSON.stringify({ run: callCount }),
             },
+            finish_reason: "stop",
           },
         ],
       });
@@ -328,6 +521,11 @@ outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
     instructions: Generate one record
+    constrain:
+      type: object
+      shape:
+        run:
+          type: number
 `,
       );
 
@@ -338,6 +536,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -384,8 +583,7 @@ stages:
 });
 
 Deno.test({
-  name:
-    "main.ts repeats lua workflows with fresh LLM chat history each iteration",
+  name: "main.ts resets generated Lua history for every workflow repeat",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const seenMessageCounts: number[] = [];
@@ -424,11 +622,13 @@ stages:
   - id: lua_stage
     mode: lua
     instructions: Run lua
+    includeHistory: true
     lua:
       source: inline
       code: |
-        local value = LLM.generate("Emit one short token")
-        return { value = value }
+        local first = LLM.generate("Emit the first short token"):await()
+        local second = LLM.generate("Emit the second short token"):await()
+        return { first = first, second = second }
 `,
       );
 
@@ -439,6 +639,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -453,10 +654,20 @@ stages:
 
       assertEquals(output.code, 0);
       assertEquals(report.ok, true);
-      assertEquals(seenMessageCounts, [1, 1]);
+      assertEquals(seenMessageCounts, [2, 4, 2, 4]);
+      const persistedKeys = collectObjectKeys(report);
+      assertEquals(persistedKeys.has("messages"), false);
+      assertEquals(persistedKeys.has("messageHistory"), false);
+      assertEquals(persistedKeys.has("newMessages"), false);
+      const datasetRecords = (await Deno.readTextFile(report.outputJsonlPath))
+        .trim().split("\n").map((line: string) => JSON.parse(line));
+      const datasetKeys = collectObjectKeys(datasetRecords);
+      assertEquals(datasetKeys.has("messages"), false);
+      assertEquals(datasetKeys.has("messageHistory"), false);
+      assertEquals(datasetKeys.has("newMessages"), false);
       assertEquals(report.result.outputsByStage.lua_stage, [
-        { value: "repeat-1" },
-        { value: "repeat-2" },
+        { first: "repeat-1", second: "repeat-2" },
+        { first: "repeat-3", second: "repeat-4" },
       ]);
     } finally {
       await server.close();
@@ -477,15 +688,21 @@ Deno.test({
       const messages = payload.messages ?? [];
       const userMessage = messages[messages.length - 1];
       const prompt = userMessage?.content ?? "";
+      const fullPrompt = messages.map((message: { content?: string }) =>
+        message.content ?? ""
+      ).join("\n");
 
-      if (prompt.includes("Emit array")) {
+      if (fullPrompt.includes("Emit array")) {
         seedCallCount++;
         return Response.json({
           choices: [
             {
               message: {
-                content: JSON.stringify([{ id: seedCallCount }]),
+                // Non-object constrain schemas are enveloped as `{ value }` by
+                // the structured-output path.
+                content: JSON.stringify({ value: [{ id: seedCallCount }] }),
               },
+              finish_reason: "stop",
             },
           ],
         });
@@ -499,6 +716,7 @@ Deno.test({
             message: {
               content: JSON.stringify({ id, normalized: true }),
             },
+            finish_reason: "stop",
           },
         ],
       });
@@ -521,9 +739,23 @@ outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
     instructions: Emit array
+    constrain:
+      type: array
+      items:
+        type: object
+        shape:
+          id:
+            type: number
   - name: normalize
     mode: iter
     instructions: Normalize one record
+    constrain:
+      type: object
+      shape:
+        id:
+          type: number
+        normalized:
+          type: boolean
 `,
       );
 
@@ -534,6 +766,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -544,13 +777,16 @@ stages:
       });
 
       const output = await command.output();
-      const report = JSON.parse(new TextDecoder().decode(output.stdout).trim());
-      const jsonlText = await Deno.readTextFile(
-        `${outputDir}/repeat-array-run.jsonl`,
+      const stdout = new TextDecoder().decode(output.stdout).trim();
+      const stderr = new TextDecoder().decode(output.stderr).trim();
+      assertEquals(
+        output.code,
+        0,
+        `subprocess failed\nstdout:\n${stdout}\nstderr:\n${stderr}`,
       );
-
-      assertEquals(output.code, 0);
+      const report = JSON.parse(stdout);
       assertEquals(report.ok, true);
+      const jsonlText = await Deno.readTextFile(report.outputJsonlPath);
       assertEquals(report.result.outputsByStage.normalize, [
         [{ id: 1, normalized: true }],
         [{ id: 2, normalized: true }],
@@ -617,6 +853,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -683,6 +920,7 @@ name: reasoning-think
 model: yaml-model
 endpoint: ${server.baseUrl}
 reasoningMode: think
+reasoningEffort: high
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
@@ -697,6 +935,7 @@ name: reasoning-openai
 model: yaml-model
 endpoint: ${server.baseUrl}
 reasoningMode: openai
+reasoningEffort: low
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
@@ -740,6 +979,7 @@ stages:
             "--allow-write",
             "--allow-net",
             "--allow-env",
+            "--allow-sys=hostname",
             "main.ts",
             "--console",
             "full",
@@ -753,8 +993,10 @@ stages:
       }
 
       assertEquals(seenPayloads[0].think, true);
+      assertEquals(seenPayloads[0].reasoning_effort, "high");
       assertEquals(seenPayloads[0].extra_body, undefined);
       assertEquals(seenPayloads[1].think, undefined);
+      assertEquals(seenPayloads[1].reasoning_effort, "low");
       assertEquals(seenPayloads[1].extra_body, {
         reasoning: { enabled: true },
       });
@@ -811,7 +1053,7 @@ name: structured-mode-run
 model: yaml-model
 provider: openai
 endpoint: ${server.baseUrl}
-structuredOutputMode: json
+structuredOutputMode: native
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: typed
@@ -833,6 +1075,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -852,7 +1095,10 @@ stages:
         count: 7,
         label: "json-mode",
       });
-      assertEquals(lastPayload?.response_format, { type: "json_object" });
+      const responseFormat = lastPayload?.response_format as
+        | { type?: string }
+        | undefined;
+      assertEquals(responseFormat?.type, "json_object");
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -899,6 +1145,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -979,6 +1226,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1039,6 +1287,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1115,6 +1364,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1165,6 +1415,7 @@ stages:
           "--allow-read",
           "--allow-write",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1263,6 +1514,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1479,6 +1731,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1581,6 +1834,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1689,6 +1943,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1805,6 +2060,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -1935,6 +2191,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2077,6 +2334,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2092,6 +2350,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2202,6 +2461,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2310,6 +2570,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2412,6 +2673,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2492,6 +2754,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--no-progress",
           pipelinePath,
@@ -2585,6 +2848,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "warnings",
@@ -2656,6 +2920,7 @@ stages:
         "--allow-write",
         "--allow-net",
         "--allow-env",
+        "--allow-sys=hostname",
         "main.ts",
         "--no-progress",
         pipelinePath,
@@ -2712,12 +2977,14 @@ Deno.test({
             message: {
               content: JSON.stringify({ candidate: { text: "hello" } }),
             },
+            finish_reason: "stop",
           }],
         });
       }
       return Response.json({
         choices: [{
           message: { content: JSON.stringify({ finalized: true }) },
+          finish_reason: "stop",
         }],
       });
     });
@@ -2734,6 +3001,7 @@ Deno.test({
           message: {
             content: JSON.stringify({ decision: { route: "accept" } }),
           },
+          finish_reason: "stop",
         }],
       });
     });
@@ -2754,6 +3022,14 @@ endpoint: ${childServer.baseUrl}
 stages:
   - id: judge
     instructions: Return decision JSON
+    constrain:
+      type: object
+      shape:
+        decision:
+          type: object
+          shape:
+            route:
+              type: string
 `,
       );
 
@@ -2767,6 +3043,14 @@ outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - id: seed
     instructions: Return seed candidate
+    constrain:
+      type: object
+      shape:
+        candidate:
+          type: object
+          shape:
+            text:
+              type: string
   - id: delegated
     mode: workflow_delegate
     dependsOn: [seed]
@@ -2781,6 +3065,11 @@ stages:
       path: outputsByStage.delegated.decision.route
       equals: accept
     instructions: Return final output
+    constrain:
+      type: object
+      shape:
+        finalized:
+          type: boolean
 `,
       );
 
@@ -2791,6 +3080,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2816,6 +3106,126 @@ stages:
     } finally {
       await parentServer.close();
       await childServer.close();
+      await Deno.remove(parentPath).catch(() => {});
+      await Deno.remove(childPath).catch(() => {});
+      await Deno.remove(outputDir, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "main.ts resets generated Agent history at delegated workflow boundaries",
+  permissions: { read: true, write: true, net: true, run: true, env: true },
+  async fn() {
+    const calls: Array<{
+      model: string;
+      messages: Array<{ role: string; content: string }>;
+    }> = [];
+    const server = startLocalServer(async (req) => {
+      const payload = await req.json();
+      calls.push({
+        model: payload.model,
+        messages: payload.messages ?? [],
+      });
+      return Response.json({
+        choices: [{
+          message: { content: `reply-${calls.length}` },
+        }],
+      });
+    });
+    const parentPath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const childPath = await Deno.makeTempFile({ suffix: ".pipeline.yaml" });
+    const outputDir = await Deno.makeTempDir({
+      prefix: "datagen-delegate-history-",
+    });
+
+    try {
+      await Deno.writeTextFile(
+        childPath,
+        `
+name: child-history
+model: child-model
+endpoint: ${server.baseUrl}
+stages:
+  - id: child_lua
+    mode: lua
+    instructions: Exercise child history
+    includeHistory: true
+    lua:
+      source: inline
+      code: |
+        local first = LLM.generate("child first"):await()
+        local second = LLM.generate("child second"):await()
+        return { first = first, second = second }
+`,
+      );
+      await Deno.writeTextFile(
+        parentPath,
+        `
+name: parent-history
+model: parent-model
+endpoint: ${server.baseUrl}
+outputDir: ${outputDir.replace(/\\/g, "/")}
+stages:
+  - id: parent_lua
+    mode: lua
+    instructions: Exercise parent history
+    includeHistory: true
+    lua:
+      source: inline
+      code: |
+        local first = LLM.generate("parent first"):await()
+        local second = LLM.generate("parent second"):await()
+        return { first = first, second = second }
+  - id: delegated
+    mode: workflow_delegate
+    dependsOn: [parent_lua]
+    instructions: Run child workflow
+    delegate:
+      workflowPath: ${childPath.replace(/\\/g, "/")}
+      inputFromPath: outputsByStage.parent_lua
+      inputAs: initial_context
+`,
+      );
+
+      const output = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "-A",
+          "main.ts",
+          "--console",
+          "quiet",
+          parentPath,
+        ],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+      assertEquals(output.code, 0);
+      assertEquals(calls.length, 4);
+      const parentCalls = calls.filter((call) => call.model === "parent-model");
+      const childCalls = calls.filter((call) => call.model === "child-model");
+      assertEquals(parentCalls.map((call) => call.messages.length), [2, 4]);
+      assertEquals(childCalls.map((call) => call.messages.length), [2, 4]);
+      assertEquals(
+        childCalls[0].messages.some((message) =>
+          message.content.includes("parent")
+        ),
+        false,
+      );
+      // LLM.generate now renders the full block-structured user turn, so the
+      // generated text is the trailing input block rather than the whole prompt.
+      assertStringIncludes(
+        childCalls[0].messages.at(-1)?.content ?? "",
+        "child first",
+      );
+      assertStringIncludes(
+        childCalls[1].messages.at(-1)?.content ?? "",
+        "child second",
+      );
+    } finally {
+      await server.close();
       await Deno.remove(parentPath).catch(() => {});
       await Deno.remove(childPath).catch(() => {});
       await Deno.remove(outputDir, { recursive: true }).catch(() => {});
@@ -2906,6 +3316,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -2941,6 +3352,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3049,6 +3461,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3146,6 +3559,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--checkpoint-every",
           "1",
@@ -3164,6 +3578,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--output-dir",
           otherOutputDir,
@@ -3279,6 +3694,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3338,6 +3754,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3364,7 +3781,7 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts uses pipeline models list and per-stage model overrides",
+  name: "main.ts uses pipeline default and raw per-stage model overrides",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const seenModels: string[] = [];
@@ -3386,10 +3803,7 @@ Deno.test({
 name: models-runtime-run
 provider: openai
 endpoint: ${server.baseUrl}
-models:
-  - model: list-default-model
-    provider: openai
-    endpoint: ${server.baseUrl}
+model: pipeline-default-model
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
@@ -3407,6 +3821,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           pipelinePath,
         ],
@@ -3415,7 +3830,10 @@ stages:
       }).output();
 
       assertEquals(output.code, 0);
-      assertEquals(seenModels, ["list-default-model", "stage-override-model"]);
+      assertEquals(seenModels, [
+        "pipeline-default-model",
+        "stage-override-model",
+      ]);
     } finally {
       await server.close();
       await Deno.remove(pipelinePath).catch(() => {});
@@ -3425,7 +3843,7 @@ stages:
 });
 
 Deno.test({
-  name: "main.ts rejects chat template files outside workflow directory",
+  name: "main.ts rejects removed completionMode and chatTemplate fields",
   permissions: { read: true, write: true, net: true, run: true, env: true },
   async fn() {
     const workflowDir = await Deno.makeTempDir({
@@ -3433,20 +3851,18 @@ Deno.test({
     });
     const pipelinePath = `${workflowDir}/template-escape.pipeline.yaml`;
     const outputDir = `${workflowDir}/output`;
-    const outsideTemplate = await Deno.makeTempFile({ suffix: ".njk" });
     try {
-      await Deno.writeTextFile(outsideTemplate, "{{ messages[0].content }}");
       await Deno.writeTextFile(
         pipelinePath,
         `
 name: template-escape
 model: yaml-model
+models:
+  - model: removed-fallback
 provider: openai
 endpoint: http://127.0.0.1:9/
 completionMode: text
-chatTemplate:
-  source: file
-  filePath: ${outsideTemplate.replace(/\\/g, "/")}
+chatTemplate: default
 outputDir: ${outputDir.replace(/\\/g, "/")}
 stages:
   - name: seed
@@ -3461,6 +3877,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3469,18 +3886,21 @@ stages:
         stdout: "piped",
         stderr: "piped",
       }).output();
-      const report = JSON.parse(
-        await Deno.readTextFile(`${outputDir}/template-escape.report.json`),
-      );
-
-      assertEquals(output.code, 3);
+      assertEquals(output.code, 2);
       assertStringIncludes(
-        report.result.failedStage.error.message,
-        "must stay within workflow directory",
+        new TextDecoder().decode(output.stderr),
+        "completionMode",
+      );
+      assertStringIncludes(
+        new TextDecoder().decode(output.stderr),
+        "chatTemplate",
+      );
+      assertStringIncludes(
+        new TextDecoder().decode(output.stderr),
+        "models",
       );
     } finally {
       await Deno.remove(workflowDir, { recursive: true }).catch(() => {});
-      await Deno.remove(outsideTemplate).catch(() => {});
     }
   },
 });
@@ -3520,6 +3940,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3579,6 +4000,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",
@@ -3647,6 +4069,7 @@ Deno.test({
           "--allow-read",
           "--allow-write",
           "--allow-env",
+          "--allow-sys=hostname",
           "--allow-net",
           "main.ts",
           "--console",
@@ -3726,6 +4149,7 @@ stages:
           "--allow-write",
           "--allow-net",
           "--allow-env",
+          "--allow-sys=hostname",
           "main.ts",
           "--console",
           "full",

@@ -6,17 +6,17 @@ local missingContentCount = 0
 
 for i = 1, #inputRecords do
   local row = inputRecords[i] or {}
-  local ticketId = Datagen.get(row, "id", Datagen.textTemplate("ticket-$1", {}, i))
-  local title = Datagen.trim(Datagen.get(row, "title", ""))
-  local body = Datagen.trim(Datagen.get(row, "body", ""))
-  local product = Datagen.lower(Datagen.get(row, "product", "general"))
-  local priorityHint = Datagen.lower(Datagen.get(row, "priorityHint", "medium"))
+  local ticketId = Object.get(row, "id", Prompt.render("ticket-$1", {}, i):await())
+  local title = Text.trim(Object.get(row, "title", ""))
+  local body = Text.trim(Object.get(row, "body", ""))
+  local product = Text.lower(Object.get(row, "product", "general"))
+  local priorityHint = Text.lower(Object.get(row, "priorityHint", "medium"))
 
-  local metaRaw = Datagen.get(row, "meta.raw_json", nil)
+  local metaRaw = Object.get(row, "meta.raw_json", nil)
   if metaRaw ~= nil then
-    local parsedMeta = Datagen.fromJson(metaRaw, {})
-    if Datagen.has(parsedMeta, "severity") then
-      priorityHint = Datagen.lower(Datagen.get(parsedMeta, "severity", priorityHint))
+    local parsedMeta = Json.decode(metaRaw, {})
+    if Object.has(parsedMeta, "severity") then
+      priorityHint = Text.lower(Object.get(parsedMeta, "severity", priorityHint))
     end
   end
 
@@ -26,9 +26,9 @@ for i = 1, #inputRecords do
 
   if title == "" or body == "" then
     missingContentCount = missingContentCount + 1
-    Datagen.emitWarning(
+    Diagnostics.warning(
       "lua.preprocess.missing_text",
-      Datagen.textTemplate("ticket {id} is missing title/body content", { id = ticketId })
+      Prompt.render("ticket {id} is missing title/body content", { id = ticketId }):await()
     )
   end
 
@@ -37,14 +37,14 @@ for i = 1, #inputRecords do
     title = title,
     body = body,
     product = product,
-    productLabel = Datagen.upper(product),
+    productLabel = Text.upper(product),
     priorityHint = priorityHint,
-    slug = Datagen.slug(title)
+    slug = Text.slug(title)
   }
 end
 
 if #normalized == 0 then
-  Datagen.emitWarning("lua.preprocess.empty", "No tickets were found in pipeline input")
+  Diagnostics.warning("lua.preprocess.empty", "No tickets were found in pipeline input")
 end
 
 local stats = {
@@ -52,14 +52,14 @@ local stats = {
   highHintCount = 0,
   missingContentCount = 0
 }
-stats = Datagen.set(stats, "highHintCount", highHintCount)
-stats = Datagen.set(stats, "missingContentCount", missingContentCount)
+stats = Object.set(stats, "highHintCount", highHintCount)
+stats = Object.set(stats, "missingContentCount", missingContentCount)
 
-local auditJson = Datagen.toJson({
+local auditJson = Json.encode({
   source = "pipeline_input",
   stage = ctx.stageIdentifier
 })
-local audit = Datagen.fromJson(auditJson, {})
+local audit = Json.decode(auditJson, {})
 
 return {
   tickets = normalized,

@@ -1,3 +1,21 @@
 .omx
+.codex
+.agents
 tests/outputs/
 output
+
+# local temp files
+temp/
+
+# Compiled binaries (deno task build)
+/DataGen
+/DataGen.exe
+
+# Example and test run outputs
+/examples/outputs/
+
+# Local working notes
+/TODO.md
+.kilo/
+.local/
+.env

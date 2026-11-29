@@ -30,4 +30,3 @@ stages:
         filePath: ./lua/09_fix_inline_think.lua
         runtime:
           functionTimeoutMs: 1000
-          openStandardLibs: true

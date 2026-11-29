@@ -11,7 +11,6 @@ endpoint: http://localhost:11434/
 outputDir: ./examples/outputs
 luaRuntime:
   functionTimeoutMs: 2000
-  openStandardLibs: true
   injectObjects: true
   enableProxy: true
   traceAllocations: false
@@ -84,43 +83,43 @@ stages:
       code: |
         local ctx = ...
         local inputData = ctx.stageInput or {}
-        local tickets = Datagen.get(inputData, "tickets", {})
+        local tickets = Object.get(inputData, "tickets", {})
         local triaged = {}
         local highPriorityCount = 0
 
         for i = 1, #tickets do
           local ticket = tickets[i]
 
-          local summaryPrompt = Datagen.textTemplate(
+          local summaryPrompt = Prompt.render(
             "Summarize this support ticket in one short sentence.\nTitle: {title}\nBody: {body}",
             { title = ticket.title, body = ticket.body }
-          )
+          ):await()
           local summary = LLM.generate(summaryPrompt, {
             max_tokens = 80,
             temperature = 0.2,
             reasoning_mode = "think",
             think = false
-          })
+          }):await()
 
-          local routePrompt = Datagen.textTemplate(
+          local routePrompt = Prompt.render(
             "Return JSON object only with keys priority, team, rationale.\npriority must be one of low|medium|high.\nteam must be one of billing|product|support.\nTicket title: {title}\nTicket body: {body}\nPriority hint: {hint}",
             {
               title = ticket.title,
               body = ticket.body,
               hint = ticket.priorityHint
             }
-          )
+          ):await()
           local decision = LLM.generateObject(routePrompt, {
             max_tokens = 120,
             temperature = 0,
             reasoning_mode = "think",
             think = false
-          })
+          }):await()
 
-          local priority = Datagen.lower(Datagen.get(decision, "priority", "medium"))
-          local team = Datagen.lower(Datagen.get(decision, "team", "support"))
-          local rationale = Datagen.trim(Datagen.get(decision, "rationale", ""))
-          local summaryClean = Datagen.trim(summary)
+          local priority = Text.lower(Object.get(decision, "priority", "medium"))
+          local team = Text.lower(Object.get(decision, "team", "support"))
+          local rationale = Text.trim(Object.get(decision, "rationale", ""))
+          local summaryClean = Text.trim(summary)
 
           local base = {
             id = ticket.id,
@@ -135,28 +134,28 @@ stages:
               rationale = ""
             }
           }
-          local withSummary = Datagen.set(base, "analysis.summary", summaryClean)
-          local withPriority = Datagen.set(withSummary, "analysis.priority", priority)
-          local withTeam = Datagen.set(withPriority, "analysis.team", team)
-          local enriched = Datagen.set(withTeam, "analysis.rationale", rationale)
+          local withSummary = Object.set(base, "analysis.summary", summaryClean)
+          local withPriority = Object.set(withSummary, "analysis.priority", priority)
+          local withTeam = Object.set(withPriority, "analysis.team", team)
+          local enriched = Object.set(withTeam, "analysis.rationale", rationale)
 
           if priority == "high" then
             highPriorityCount = highPriorityCount + 1
-            Datagen.emitWarning(
+            Diagnostics.warning(
               "lua.triage.high_priority",
-              Datagen.textTemplate("ticket {id} classified as high priority", { id = ticket.id })
+              Prompt.render("ticket {id} classified as high priority", { id = ticket.id }):await()
             )
           end
 
           triaged[#triaged + 1] = enriched
         end
 
-        local metrics = Datagen.clone(Datagen.get(inputData, "stats", {
+        local metrics = Object.clone(Object.get(inputData, "stats", {
           inputCount = #tickets,
           highHintCount = 0,
           missingContentCount = 0
         }))
-        metrics = Datagen.set(metrics, "inputCount", #tickets)
+        metrics = Object.set(metrics, "inputCount", #tickets)
 
         return {
           tickets = triaged,
@@ -214,8 +213,8 @@ stages:
       code: |
         local ctx = ...
         local triage = ctx.stageInput or {}
-        local total = #Datagen.get(triage, "tickets", {})
-        local high = Datagen.get(triage, "highPriorityCount", 0)
+        local total = #Object.get(triage, "tickets", {})
+        local high = Object.get(triage, "highPriorityCount", 0)
         local shouldEscalate = high > 0
         return {
           totalTickets = total,
@@ -257,7 +256,7 @@ stages:
       code: |
         local ctx = ...
         local triage = ctx.stageInput or {}
-        local tickets = Datagen.get(triage, "tickets", {})
+        local tickets = Object.get(triage, "tickets", {})
         local rows = {}
 
         for i = 1, #tickets do
@@ -267,9 +266,9 @@ stages:
             product = item.product,
             title = item.title,
             body = item.body,
-            priority = Datagen.get(item, "analysis.priority", "medium"),
-            team = Datagen.get(item, "analysis.team", "support"),
-            summary = Datagen.get(item, "analysis.summary", "")
+            priority = Object.get(item, "analysis.priority", "medium"),
+            team = Object.get(item, "analysis.team", "support"),
+            summary = Object.get(item, "analysis.summary", "")
           }
         end
 
@@ -330,24 +329,24 @@ stages:
       source: inline
       code: |
         local ctx = ...
-        local triage = Datagen.get(ctx, "outputsByStage.classify_tickets", {})
-        local flags = Datagen.get(ctx, "outputsByStage.compute_run_flags", {})
+        local triage = Object.get(ctx, "outputsByStage.classify_tickets", {})
+        local flags = Object.get(ctx, "outputsByStage.compute_run_flags", {})
         local replies = ctx.stageInput or {}
-        local escalation = Datagen.get(ctx, "outputsByStage.escalation_digest", nil)
-        local tickets = Datagen.get(triage, "tickets", {})
+        local escalation = Object.get(ctx, "outputsByStage.escalation_digest", nil)
+        local tickets = Object.get(triage, "tickets", {})
 
         local markdown = "## Ticket Triage Review\n\n"
-        markdown = markdown .. Datagen.textTemplate(
+        markdown = markdown .. Prompt.render(
           "- Total tickets: {total}\n- High priority: {high}\n\n",
           {
-            total = Datagen.get(flags, "totalTickets", #tickets),
-            high = Datagen.get(flags, "highPriorityCount", 0)
+            total = Object.get(flags, "totalTickets", #tickets),
+            high = Object.get(flags, "highPriorityCount", 0)
           }
-        )
+        ):await()
 
         if escalation ~= nil then
           markdown = markdown .. "## Escalation Digest\n"
-          markdown = markdown .. Datagen.get(escalation, "incidentSummary", "") .. "\n\n"
+          markdown = markdown .. Object.get(escalation, "incidentSummary", "") .. "\n\n"
         end
 
         local jsonl = {}
@@ -357,14 +356,14 @@ stages:
           local row = {
             id = item.id,
             product = item.product,
-            priority = Datagen.get(item, "analysis.priority", "medium"),
-            team = Datagen.get(item, "analysis.team", "support"),
-            summary = Datagen.get(item, "analysis.summary", ""),
-            reply = Datagen.get(reply, "response", "")
+            priority = Object.get(item, "analysis.priority", "medium"),
+            team = Object.get(item, "analysis.team", "support"),
+            summary = Object.get(item, "analysis.summary", ""),
+            reply = Object.get(reply, "response", "")
           }
-          jsonl[#jsonl + 1] = Datagen.toJson(row)
+          jsonl[#jsonl + 1] = Json.encode(row)
 
-          markdown = markdown .. Datagen.textTemplate(
+          markdown = markdown .. Prompt.render(
             "### {id} [{priority}/{team}]\nSummary: {summary}\nReply: {reply}\n\n",
             {
               id = row.id,
@@ -373,14 +372,14 @@ stages:
               summary = row.summary,
               reply = row.reply
             }
-          )
+          ):await()
         end
 
-        local metricsJson = Datagen.toJson(Datagen.get(triage, "metrics", {}))
-        local metrics = Datagen.fromJson(metricsJson, {})
+        local metricsJson = Json.encode(Object.get(triage, "metrics", {}))
+        local metrics = Json.decode(metricsJson, {})
 
         if #tickets == 0 then
-          Datagen.emitWarning("lua.triage.empty", "No tickets available for review packet")
+          Diagnostics.warning("lua.triage.empty", "No tickets available for review packet")
         end
 
         return {

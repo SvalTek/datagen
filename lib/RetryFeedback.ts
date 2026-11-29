@@ -1,9 +1,8 @@
 import type { ValidationIssue } from "./StageValidator.ts";
 
 export type RetryFailureKind =
-  | "invalid_json"
-  | "invalid_content_output"
   | "empty_output"
+  | "model_output_truncated"
   | "constrain_mismatch"
   | "validator_mismatch";
 
@@ -81,17 +80,7 @@ export function buildRetryFeedbackAppendix(
     "- Reason:",
   ];
 
-  if (input.failureKind === "invalid_json") {
-    pushReasonBullet(
-      lines,
-      "Previous response was not valid JSON parseable by JSON.parse.",
-    );
-  } else if (input.failureKind === "invalid_content_output") {
-    pushReasonBullet(
-      lines,
-      "The response must be exactly one JSON object containing string field 'content'.",
-    );
-  } else if (input.failureKind === "empty_output") {
+  if (input.failureKind === "empty_output") {
     pushReasonBullet(
       lines,
       "Previous response was empty or did not contain a usable rewritten turn.",

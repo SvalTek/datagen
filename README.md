@@ -39,9 +39,9 @@ Datagen writes both:
 - Run reports and terminal summaries with per-stage success/fail/warn
   percentages
 - Provider support: `openai`, `ollama`
-- Completion mode selection (`chat` / `text`) with chat template rendering for
-  text-completion models via built-in (ChatML, Llama 3, Mistral) or custom
-  Nunjucks/Jinja2 templates
+- Vibes-backed purpose-specific Agents for stage generation, conversation
+  rewriting, and Lua `LLM.*` calls
+- OpenAI-compatible and native Ollama model adapters
 
 ## Requirements
 
@@ -143,6 +143,8 @@ Defined in [`deno.jsonc`](./deno.jsonc):
   behavior
 - [Lua Stage Patterns](./docs/lua-stage-patterns.md)\
   Practical Lua stage authoring patterns and anti-patterns
+- [Lua Binding API](./docs/api/luabindings.md)\
+  Namespace responsibilities and async script calls
 
 ## Sample Workflows
 
@@ -151,5 +153,6 @@ Defined in [`deno.jsonc`](./deno.jsonc):
 - [examples/rp.pipeline.yaml](./examples/rp.pipeline.yaml)
 - [examples/sharegpt-rewrite.pipeline.yaml](./examples/sharegpt-rewrite.pipeline.yaml)
 - [examples/07_lua_bindings_triage.pipeline.yaml](./examples/07_lua_bindings_triage.pipeline.yaml)
+- [examples/10_sequential_generated_history.pipeline.yaml](./examples/10_sequential_generated_history.pipeline.yaml)
 - [examples/](./examples/README.md) (feature-tour workflows with detailed
   comments)

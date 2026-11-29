@@ -115,18 +115,18 @@ const DEFAULT_RENDER_OPTIONS = {
   resolution: 15,
   trackPiece: "=>",
   trackPoint: ">>",
-  padCharacter: " "
+  padCharacter: " ",
 } satisfies InternalDefaultRenderOptions;
 
 const DEFAULT_CLASS_OPTIONS = {
   resolution: 15,
   trackPiece: "⁃•⁃",
   trackPoint: "⟾➤⁃",
-  padCharacter: " "
+  padCharacter: " ",
 } satisfies InternalDefaultRenderOptions;
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, {
-  granularity: "grapheme"
+  granularity: "grapheme",
 });
 
 /**
@@ -199,7 +199,7 @@ function getGraphemeLength(value: string): number {
 function fitSegment(
   value: string,
   segmentWidth: number,
-  padCharacter: string
+  padCharacter: string,
 ): string {
   const graphemes = splitGraphemes(value);
 
@@ -246,7 +246,7 @@ function clampProgressValue(value: number, max: number): number {
 export function createProgressBar(
   value: number,
   max: number,
-  options: ProgressBarRenderOptions = {}
+  options: ProgressBarRenderOptions = {},
 ): string {
   const {
     resolution = DEFAULT_RENDER_OPTIONS.resolution,
@@ -255,9 +255,9 @@ export function createProgressBar(
     segmentWidth = Math.max(
       getGraphemeLength(trackPiece),
       getGraphemeLength(trackPoint),
-      1
+      1,
     ),
-    padCharacter = DEFAULT_RENDER_OPTIONS.padCharacter
+    padCharacter = DEFAULT_RENDER_OPTIONS.padCharacter,
   } = options;
 
   assertMax(max);
@@ -268,7 +268,7 @@ export function createProgressBar(
   const segmentValue = max / resolution;
   const activeIndex = Math.min(
     resolution - 1,
-    Math.floor(safeValue / segmentValue)
+    Math.floor(safeValue / segmentValue),
   );
   const inactiveSegment = fitSegment(trackPiece, segmentWidth, padCharacter);
   const activeSegment = fitSegment(trackPoint, segmentWidth, padCharacter);
@@ -339,9 +339,9 @@ export class TxtProgressBar {
       segmentWidth = Math.max(
         getGraphemeLength(trackPiece),
         getGraphemeLength(trackPoint),
-        1
+        1,
       ),
-      padCharacter = DEFAULT_CLASS_OPTIONS.padCharacter
+      padCharacter = DEFAULT_CLASS_OPTIONS.padCharacter,
     } = options;
 
     assertMax(max);
@@ -400,7 +400,7 @@ export class TxtProgressBar {
       trackPiece: this.trackPiece,
       trackPoint: this.trackPoint,
       segmentWidth: this.segmentWidth,
-      padCharacter: this.padCharacter
+      padCharacter: this.padCharacter,
     };
   }
 
@@ -415,7 +415,7 @@ export class TxtProgressBar {
       trackPiece: this.trackPiece,
       trackPoint: this.trackPoint,
       segmentWidth: this.segmentWidth,
-      padCharacter: this.padCharacter
+      padCharacter: this.padCharacter,
     });
   }
 }

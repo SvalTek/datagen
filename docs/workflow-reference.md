@@ -17,18 +17,9 @@ description: Optional description
 model: qwen2.5:14b
 endpoint: http://localhost:11434/
 provider: ollama
-models:
-  - model: qwen2.5:14b
-    provider: ollama
-    endpoint: http://localhost:11434/
-  - model: gpt-4o-mini
-    provider: openai
-    endpoint: https://api.openai.com/v1/
-    apiKeyEnv: OPENAI_API_KEY
-structuredOutputMode: off
+structuredOutputMode: native
 reasoningMode: off
-completionMode: chat
-chatTemplate: default
+reasoningEffort: high
 apiKeyEnv: OPENROUTER_API_KEY
 httpReferer: https://example.com/datagen
 xTitle: Datagen
@@ -55,7 +46,7 @@ stages:
     when:
       path: outputsByStage.seed_stage.enabled
       equals: true
-    parallelism: 4
+    parallelism: 1
     instructions: >
       Rewrite the current target.
       Loaded {{ pipelineInputRecords | length }} input records.
@@ -67,11 +58,19 @@ stages:
         - Focus on {{ initialContext.domain }}
       exclude:
         - Commentary
-    history: >
+    context: >
       Prior stage produced {{ outputsByStage.seed_stage.records | length }} items.
     examples:
       - input: hello
         output: world
+    promptTemplates:
+      user: |
+        {% if hint %}{{ hint }}
+
+        {% endif %}{{ stageInstructions }}
+
+        {{ inputText }}
+    includeHistory: false
     reasoning: false
     mode: record_transform
     input:
@@ -168,73 +167,30 @@ Resolution order:
 3. `DATAGEN_PROVIDER`
 4. default `openai`
 
-### `models`
-
-Optional array of model configurations for provider fallback.
-
-```yaml
-models:
-  - model: qwen2.5:14b
-    provider: ollama
-    endpoint: http://localhost:11434/
-  - model: gpt-4o-mini
-    provider: openai
-    endpoint: https://api.openai.com/v1/
-    apiKeyEnv: OPENAI_API_KEY
-```
-
-Supported per-entry fields:
-
-- `model` required — model identifier string
-- `provider` optional — defaults to pipeline-level `provider`
-- `endpoint` optional — defaults to pipeline-level `endpoint`
-- `apiKeyEnv` optional — environment variable name for API key
-- `httpReferer` optional — HTTP Referer header for provider attribution
-- `xTitle` optional — HTTP X-Title header for provider attribution
-
-Behavior:
-
-- The top-level `model` / `provider` / `endpoint` fields act as the **default
-  config** (index 0).
-- If `models` is present, each entry is tried in order on transport failure
-  (HTTP 5xx, 429, network error).
-- Every model config in the list must have a `model` string. Other fields
-  fall back to pipeline-level defaults.
-- Individual stages can override the selected model with a `model` string
-  field (see [Stage `model`](#model-1)).
-
 ### `structuredOutputMode`
 
 Optional structured-output strategy for constrained stages.
 
 Supported values:
 
-- `object`
-- `json`
-- `json-array`
-- `off`
+- `native`
+- `tool`
+- `prompted`
 
 Default when omitted:
 
-- `off`
+- `native`
 
 This field is only relevant when a stage has `constrain`.
 
-- `object`
-  - use provider/schema-based structured generation
-  - fail if the backend cannot satisfy structured object generation cleanly
-- `json`
-  - request backend JSON-object mode
-  - then parse locally and validate against the constrain schema
-- `json-array`
-  - request backend JSON-object mode
-  - strip exactly one top-level array wrapper from the raw JSON output
-  - then validate the resulting JSON text against the constrain schema
-  - intended for models/providers that return `[ { ... } ]` when the workflow
-    expects a single constrained object
-- `off`
-  - do not request backend structured/JSON mode
-  - generate text, then parse locally and validate against the constrain schema
+- `native` uses the provider's native structured-output support.
+- `tool` asks Vibes to obtain the schema value through a tool call.
+- `prompted` asks Vibes to enforce the schema through prompting and validation.
+
+Datagen converts `constrain` to Zod and supplies it to the stage Agent. Root
+arrays and other non-object roots are privately enveloped and unwrapped; the
+stage output itself is unchanged. Model capability selection remains the
+workflow author's responsibility.
 
 ### `reasoningMode`
 
@@ -256,84 +212,13 @@ uses a `think` payload flag; `openai` sends a reasoning object in `extra_body`.
 Strict hosted providers may ignore or reject nonstandard fields, so prefer the
 mode that matches the target backend.
 
-### `completionMode`
+### `reasoningEffort`
 
-Optional completion protocol selector.
+Optional provider-specific reasoning effort forwarded only when the stage has
+`reasoning: true` and `reasoningMode` is not `off`.
 
-Supported values:
-
-- `chat` (default)
-- `text`
-
-Default when omitted:
-
-- `chat`
-
-Controls how the prompt is sent to the model:
-
-- `chat`: messages are sent as a structured message array via
-  `/v1/chat/completions` (standard chat format).
-- `text`: messages are rendered through a chat template and sent as a single
-  prompt string via `/v1/completions`. Useful for completion-only models that
-  expect raw text with structured delimiters.
-
-Constraints in `text` mode:
-- requires an OpenAI-compatible provider (`provider: openai`)
-- requires a chat template (via `chatTemplate` field or `--chat-template` flag)
-- not supported with the Ollama provider
-- structured output mode `object` is not supported (use `json` or `off`)
-- legacy transport-backed sessions are not supported (use AI SDK provider)
-
-Can be overridden by CLI `--completion-mode`.
-
-### `chatTemplate`
-
-Optional chat template for rendering messages into a single prompt string.
-
-Accepts:
-- a built-in template name string: `chatml`, `llama3`, `mistral`, `default`
-- a raw Nunjucks/Jinja2 template string
-- an object config with `{ source, code/filePath/name }`
-
-Object config shapes:
-
-```yaml
-# Inline template
-chatTemplate:
-  source: inline
-  code: |
-    {% for message in messages %}
-    {{ message.role }}: {{ message.content }}
-    {% endfor %}
-
-# File-based template
-chatTemplate:
-  source: file
-  filePath: ./templates/chatml.njk
-
-# Named built-in
-chatTemplate:
-  source: named
-  name: chatml
-```
-
-The template receives:
-- `messages`: array of `{ role, content }` objects (system, user, assistant)
-- `add_generation_prompt`: boolean, true by default
-- `bos_token`: boolean, false by default
-
-Built-in templates:
-
-- `chatml` — `<|im_start|>role\ncontent<|im_end|>` (Qwen, Phi-3)
-- `llama3` — `<|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` (Llama 3/3.1/3.2)
-- `mistral` — alternates `[INST]` / `[/INST]` (Mistral, Mixtral)
-- `default` — `Role: content` simple fallback format
-
-When omitted, the default template (`Role: content`) is used for text-completion
-mode, and no template is used for chat mode (messages are sent as structured
-arrays).
-
-Can be overridden by CLI `--chat-template`.
+For OpenAI-compatible APIs this maps to the provider's reasoning effort option.
+Supported values depend on the selected backend.
 
 ### `apiKeyEnv`
 
@@ -430,12 +315,11 @@ Notes:
 ### `luaRuntime`
 
 Optional workflow-level default Lua runtime options applied to all `mode: lua`
-stages.
+stages. Lua standard libraries are always enabled.
 
 ```yaml
 luaRuntime:
   functionTimeoutMs: 2000
-  openStandardLibs: true
   injectObjects: true
   enableProxy: true
   traceAllocations: false
@@ -444,7 +328,6 @@ luaRuntime:
 Supported fields:
 
 - `functionTimeoutMs` non-negative integer
-- `openStandardLibs` boolean
 - `injectObjects` boolean
 - `enableProxy` boolean
 - `traceAllocations` boolean
@@ -713,13 +596,13 @@ This is the main task instruction for the stage.
 Supports Nunjucks template syntax. The following context variables are
 available:
 
-- `initialContext` — pipeline-level initial context (from child workflow or
-  CLI)
+- `initialContext` — pipeline-level initial context (from child workflow or CLI)
 - `outputsByStage` — map of stage identifier to its output object
-- `currentIterItem` — current item when stage is in `iter` or
-  `record_transform` mode
-- `pipelineInputRecords` — full pipeline input array (after
-  offset/limit/remap)
+- `currentIterItem` — current item when stage is in `iter` or `record_transform`
+  mode
+- `pipelineInputRecords` — full pipeline input array (after offset/limit/remap)
+- `llmRunsByStage` — completed LLM run metadata, usage totals, and last run by
+  stage key
 
 Example:
 
@@ -730,15 +613,15 @@ instructions: >
   Pipeline loaded {{ pipelineInputRecords | length }} input items.
 ```
 
-Missing variables render as an empty string (`throwOnUndefined: false`).
-Plain strings without template syntax pass through unchanged.
+Missing variables render as an empty string (`throwOnUndefined: false`). Plain
+strings without template syntax pass through unchanged.
 
 ### `system`
 
-Optional system prompt string.
+Optional workflow-level guidance for the stage.
 
-Datagen sends this through the model provider's system-message role where
-supported. It is not appended to the normal user prompt text.
+Datagen appends this to the Vibes Agent `systemPrompt`, after the Agent's own
+agent-specific operating contract. It is not routed to the instructions block.
 
 Supports Nunjucks template syntax with the same context variables as
 [`instructions`](#instructions).
@@ -758,18 +641,51 @@ rules:
 
 This is not a runtime validator. It only affects prompting.
 
-Each entry in `include` and `exclude` supports Nunjucks template syntax
-with the same context variables as [`instructions`](#instructions).
+Each entry in `include` and `exclude` supports Nunjucks template syntax with the
+same context variables as [`instructions`](#instructions).
 
-### `history`
+### `context`
 
-Optional extra context string appended to the prompt.
+Optional authored, non-conversational context included near the start of the
+final user prompt.
 
-This is prompt text only. It is not chat-session memory, and it does not create
-assistant/user history messages.
+Use this for background facts or workflow guidance that should not be
+represented as a chat turn.
 
 Supports Nunjucks template syntax with the same context variables as
 [`instructions`](#instructions).
+
+### `history`
+
+Optional workflow-authored synthetic chat history:
+
+```yaml
+history:
+  - role: system
+    content: The fictional setting is a lunar colony.
+  - role: user
+    content: Keep each answer under three sentences.
+  - role: assistant
+    content: Understood.
+```
+
+Each entry requires `role` (`system`, `user`, or `assistant`) and `content`.
+Content supports the same Nunjucks values as [`instructions`](#instructions).
+Turns are passed as separate role-bearing messages; they are never flattened
+into one prompt string.
+
+`history` is invalid for `conversation_rewrite`. That transform receives its
+continuity exclusively from preceding turns in the source dataset.
+
+This is distinct from:
+
+- `context`, which is authored non-conversational guidance
+- `examples`, which are task demonstrations in Agent instructions
+- source dataset history supplied by `conversation_rewrite`
+- generated Agent history controlled by `includeHistory`
+
+The old string form of `history` is invalid. Move that text to `context`, or
+split it into explicit role-bearing turns.
 
 ### `examples`
 
@@ -781,15 +697,144 @@ examples:
     output: world
 ```
 
-Useful for few-shot shaping.
+Useful for few-shot shaping. Examples are rendered as tagged demonstrations in
+the `<examples>` block of the final user prompt, before `<rules>` and
+`<instructions>`. They are not chat history and do not accumulate between calls.
+Use `exampleCount` and `randomExamples` to control how many are shown and which
+ones.
+
+### `promptTemplates`
+
+Optional inline Nunjucks replacements for Datagen's three logical prompt blocks:
+
+```yaml
+promptTemplates:
+  system: "{{ agentSystem }}"
+  instructions: |
+    {{ stageSystem }}
+    {{ examplesText }}
+  user: |
+    {% if hint %}{{ hint }}
+
+    {% endif %}{{ stageInstructions }}
+
+    {{ inputText }}
+```
+
+Supported keys are `system`, `instructions`, and `user`. Each supplied value
+completely replaces the corresponding agent-specific default. Omitted keys keep
+their defaults. The rendered user block must not be empty.
+
+Template values:
+
+- `agentSystem`, `stageSystem`, `stageInstructions`
+- `examples`, `examplesText`
+- `stageContext`
+- `rules`, `rulesText`
+- `hint`
+- `input`, `inputText`
+- `currentTurn`, `currentIterItem`
+- `initialContext`, `priorStageOutputs`, `pipelineInputRecords`
+- `llmRunsByStage`
+- `stage`
+
+History message contents are intentionally not available as a flattened template
+value.
+
+### `includeHistory`
+
+Optional boolean, default `false`.
+
+When true, successful Vibes interactions are retained as structured messages for
+the next model call in the same logical stage execution. It is useful for
+sequential synthetic generation and sequential Lua `LLM.*` calls.
+
+Generated history resets at stage, record, workflow repeat, and delegated
+workflow boundaries. Failed parsing, constrained output, validation, and helper
+retry attempts are not committed. It is invalid for `conversation_rewrite`,
+which gets continuity from actual preceding dataset turns.
+
+History-enabled `iter` execution must remain sequential. Datagen rejects it only
+when the effective worker count—the lower of the stage worker count and the CLI
+global cap—is greater than one. A high CLI cap does not invalidate a stage that
+still executes sequentially.
+
+Not supported on `batch` stages, which make a single model call and so have no
+prior turn to accumulate. Datagen rejects the combination rather than silently
+ignoring it.
+
+### `maxHistoryTokens`
+
+Optional positive integer. Valid only with `includeHistory: true`.
+
+Sets the Vibes history trimming budget. When omitted, Datagen uses half the
+resolved `numCtx`; when `numCtx` is absent, it uses `4096`.
+
+### Prompt compilation order
+
+A request is built as one ordered list of messages:
+
+1. `<system>`: Datagen's agent role, then the stage's `system` field. The agent
+   role states only which blocks exist and points at `<instructions>`; it does
+   not assert an output format, so it cannot contradict the pipeline.
+2. real chat turns: source dataset conversation turns, synthetic `history`, or
+   successful generated history when enabled
+3. final `<user>`: `<context>`, `<examples>`, `<rules>`, `<instructions>`,
+   `<previous_attempt>` (retries only), then `<input>` or `<target_turn>` last
+
+The current input or target is always the final block. Overriding
+`promptTemplates.user` replaces this template entirely.
+
+`instructions` are rendered with Nunjucks on every call, so per-item templates
+such as `{{ currentIterItem.id }}` still resolve even though the block sits at a
+fixed position in the message.
+
+### `priorTurns`
+
+Optional non-negative integer. Bounds the message history sent for a call to the
+N most recent turns, which is what preserves conversational continuity while
+limiting the context window. When omitted, all resolved history is sent. A stage
+with no history source is unaffected.
+
+It operates on the history a call actually sends, whatever produced it: source
+dataset conversation turns for `conversation_rewrite`, authored `history` for
+other modes, or the seed a generated-history controller supplies. Keeping the
+tail is deliberate; keeping the head would break continuity.
+
+With `includeHistory`, the limit is reapplied to accumulated generated messages
+before every call, so accepted turns do not grow past the configured window.
+
+May be set on the stage or under `transform`. The `transform` value applies to
+conversation rewrites and takes precedence there. `priorTurns: 0` sends no
+history.
+
+### `exampleCount`
+
+Optional positive integer. Caps how many `examples` are rendered into the
+`<examples>` block. When omitted, all examples are shown.
+
+### `randomExamples`
+
+Optional boolean. Defaults to false.
+
+When true, the example pool is shuffled once per stage execution and dealt in
+slices, so consecutive calls see different demonstrations and every example is
+used. The rotation advances per `iter` item, per conversation-rewrite turn, and
+per Lua `LLM.*` call. A retry of the same call reuses the same slice, so a retry
+still tests the same thing. Has no effect when `exampleCount` is unset or is at
+least the number of available examples.
+
+### `exampleSeed`
+
+Optional number. Seeds the shuffle used by `randomExamples`, making example
+selection reproducible across runs.
 
 ### `model`
 
 Optional model override for this stage.
 
-When set, this stage uses the specified model (resolved against the pipeline
-`models` array or top-level `model`/`endpoint`/`provider` defaults) instead of
-the pipeline-level default.
+When set, this stage uses the specified raw model identifier with the
+pipeline-level provider and endpoint instead of the pipeline default model.
 
 Example:
 
@@ -870,11 +915,13 @@ Exactly one must be set.
 
 - `initialContext` (from `--context` / `--context-file`)
 - `outputsByStage` (executed stage outputs keyed by stage key)
+- `llmRunsByStage` (completed LLM metadata keyed by stage key)
 
 Example valid paths:
 
 - `initialContext.flags.runAudit`
 - `outputsByStage.seed.shouldRunAudit`
+- `llmRunsByStage.seed.totals.requests`
 
 If a stage is skipped by `when`, downstream stages that depend on it are marked
 as blocked.
@@ -943,8 +990,8 @@ transform:
     source: inline
     code: |
       local ctx = ...
-      local turn = Datagen.clone(ctx.turn)
-      local text = Datagen.get(turn, "value", "")
+      local turn = Object.clone(ctx.turn)
+      local text = Object.get(turn, "value", "")
       turn.length_class = (#text <= 500) and "short" or "long"
       return turn
   turnPostprocess:
@@ -1051,7 +1098,6 @@ lua:
     return { ok = true, stage = ctx.stageIdentifier }
   runtime:
     functionTimeoutMs: 1000
-    openStandardLibs: false
 ```
 
 Fields:
@@ -1064,7 +1110,6 @@ Fields:
   - relative paths resolve from the current workflow file directory
 - `runtime` optional
   - `functionTimeoutMs` non-negative integer
-  - `openStandardLibs` boolean
   - `injectObjects` boolean
   - `enableProxy` boolean
   - `traceAllocations` boolean
@@ -1088,13 +1133,15 @@ Lua output contract:
 
 Lua bindings:
 
-- Datagen injects `Datagen.emitWarning(kind, message)` for non-fatal warnings
-- Datagen also injects utility bindings including `get/has/set/clone`,
-  JSON/string helpers, and `textTemplate(...)`
-- Datagen injects `LLM.generate(...)` and `LLM.generateObject(...)` bound to the
-  current workflow run's model settings (also available as `Datagen.LLM`)
-- each Lua `LLM.*` helper call uses an isolated model request; include prior Lua
-  outputs in the next prompt explicitly when you want the model to see them
+- Datagen injects `Diagnostics.warning(kind, message)` for non-fatal warnings
+- Utility namespaces are `Stage`, `Check`, `Object`, `List`, `Json`, `Text`,
+  `Regex`, and `Prompt`. `Prompt.render(...):await()` renders text templates
+- Datagen injects `LLM.generate(...):await()` and
+  `LLM.generateObject(...):await()` bound to the current workflow run's model
+  settings
+- `LLM.*` and `Prompt.render` return promises and require `:await()`.
+- accepted model outputs join generated history when `includeHistory: true`;
+  otherwise include previous Lua outputs explicitly in the next prompt
 - See [Lua Stage Reference](./lua-stage-reference.md) for the full binding
   contract and runtime-global guarantees
 
@@ -1106,6 +1153,11 @@ This is enforced at runtime through Zod-backed conversion.
 
 When `constrain` is present, Datagen switches into constrained-output handling.
 The exact strategy depends on top-level `structuredOutputMode`.
+
+Without `constrain`, a stage's output is whatever text the model produced. It is
+not parsed as JSON and not repaired. If a stage needs structured output, declare
+`constrain`; describing a JSON shape only in `instructions` and expecting
+Datagen to parse the result is no longer supported.
 
 Use `constrain` for:
 
@@ -1166,8 +1218,8 @@ Notes:
 - `record_transform` validates rewritten turns before patching and validates the
   final transformed record after patching
 - turn-level failures in `record_transform` usually preserve the original turn
-  and emit warnings, but fatal model-call failures can still fail the stage (for
-  example auth failures and streaming rewrite path failures)
+  and emit warnings; authorization failures stop the stage. This recovery policy
+  is the same for eager and streaming dataset reads.
 
 ### `retry`
 
@@ -1187,7 +1239,8 @@ Current scope:
 Behavior:
 
 - retries only on prompt-correctable failures such as invalid JSON, constrain
-  mismatch, validator mismatch, or empty rewrite output
+  mismatch, validator mismatch, empty rewrite output, or provider-reported
+  output truncation (`finishReason: length`)
 - `maxAttempts` counts the initial attempt
 - when `enabled: true` and `maxAttempts` is omitted, the default is `2`
 - retry feedback includes the failure reason and any validator hints
@@ -1390,6 +1443,9 @@ Run report notes:
   run ended
 - `result.outputsByStage` stores per-stage outputs
   - when `repeat > 1`, each stage key maps to an array of per-repeat outputs
+- `result.llmRunsByStage` stores ordered call metadata, per-stage usage totals,
+  and the last call. It is included in streaming checkpoints and resumes without
+  duplicating completed calls.
 - `result.stageMeta` stores aggregate per-stage execution stats:
   - counts reflect final execution outcomes, not intermediate retry attempts
   - `sampleCount`
@@ -1411,8 +1467,5 @@ Workflow settings can be overridden by CLI flags such as:
 - `--max-tokens`
 - `--temperature`
 - `--parallelism`
-
-- `--completion-mode`
-- `--chat-template`
 
 See [CLI Reference](./cli-reference.md) for the full flag list.

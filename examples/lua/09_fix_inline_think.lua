@@ -1,6 +1,6 @@
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
-local text = Datagen.get(turn, "value", "")
+local turn = Object.clone(ctx.turn)
+local text = Object.get(turn, "value", "")
 
 text = string.gsub(text, "\r\n", "\n")
 text = string.gsub(text, "\r", "\n")
@@ -101,7 +101,7 @@ end
 local new_text = table.concat(parts, "\n")
 turn.value = new_text
 
-Datagen.emitInfo(
+Diagnostics.info(
   "lua.fixed_inline_think",
   string.format("Original: %s\nRewritten: %s", text, new_text)
 )

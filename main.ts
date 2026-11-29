@@ -3,18 +3,14 @@ import {
   PipelineParseError,
   PipelineValidationError,
 } from "./lib/PipelineLoader.ts";
-import { type CompletionSettings } from "./lib/ChatSession.ts";
+import { type CompletionSettings } from "./lib/llm/types.ts";
 import {
   InputDatasetParseError,
   InputDatasetRemapError,
   InputDatasetValidationError,
 } from "./lib/InputDatasetLoader.ts";
 import { CliReporter, type ConsoleMode } from "./lib/CliReporter.ts";
-import type {
-  ChatTemplateSource,
-  CompletionMode,
-  PipelineProvider,
-} from "./structures/TaskSchema.ts";
+import type { PipelineProvider } from "./structures/TaskSchema.ts";
 import { executeWorkflowFile } from "./lib/WorkflowRuntime.ts";
 
 const EXIT_OK = 0;
@@ -41,8 +37,6 @@ interface CliOptions {
   parallelism?: number;
   resumePath?: string;
   checkpointEvery?: number;
-  completionMode?: CompletionMode;
-  chatTemplate?: string | ChatTemplateSource;
 }
 
 type CliParseResult =
@@ -77,8 +71,6 @@ function usage(): string {
     "  --console <mode>        Console output mode: summary, warnings, quiet, full",
     "  --progress              Force live progress display on",
     "  --no-progress           Disable live progress display",
-    "  --completion-mode <mode> Completion mode: chat or text (default: chat)",
-    "  --chat-template <val>    Chat template: built-in name (chatml, llama3, mistral), inline code, or file:path",
     "  --show-thoughts         Show model reasoning/thoughts in terminal output",
     "  --help                  Show this help",
   ].join("\n");
@@ -415,44 +407,6 @@ function parseCliArgs(args: string[]): CliParseResult {
         };
         break;
       }
-      case "--completion-mode": {
-        const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --completion-mode",
-            showUsage: true,
-          };
-        }
-        if (value !== "chat" && value !== "text") {
-          return {
-            ok: false,
-            message:
-              "Invalid value for --completion-mode. Expected one of: chat, text",
-            showUsage: true,
-          };
-        }
-        options.completionMode = value;
-        break;
-      }
-      case "--chat-template": {
-        const value = takeValue();
-        if (!value) {
-          return {
-            ok: false,
-            message: "Missing value for --chat-template",
-            showUsage: true,
-          };
-        }
-        if (value.startsWith("file:")) {
-          options.chatTemplate = { source: "file", filePath: value.slice(5) };
-        } else if (value.startsWith("named:")) {
-          options.chatTemplate = { source: "named", name: value.slice(6) };
-        } else {
-          options.chatTemplate = value;
-        }
-        break;
-      }
       case "--parallelism": {
         const value = takeValue();
         if (!value) {
@@ -700,8 +654,6 @@ export async function runMain(args: string[]): Promise<number> {
         parallelism: options.parallelism,
         resumePath: options.resumePath,
         checkpointEvery: options.checkpointEvery,
-        completionMode: options.completionMode,
-        chatTemplate: options.chatTemplate,
       },
       initialContext,
       showThoughts: options.showThoughts,

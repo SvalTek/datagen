@@ -14,7 +14,7 @@ for i = 1, #inputRecords do
 end
 
 if #outputRecords == 0 then
-  Datagen.emitWarning("lua.normalize.empty", "No records found in stageInput.records")
+  Diagnostics.warning("lua.normalize.empty", "No records found in stageInput.records")
 end
 
 return {

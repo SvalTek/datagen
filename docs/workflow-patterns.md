@@ -14,7 +14,8 @@ see [Branching Workflows](./branching_workflows.md).
 
 When you open a workflow file, read it in this order:
 
-1. Runtime block (`model`, `provider`, `endpoint`, `structuredOutputMode`, `repeat`)
+1. Runtime block (`model`, `provider`, `endpoint`, `structuredOutputMode`,
+   `repeat`)
 2. Input block (`input`) if present
 3. Stage list (`stages`) and each stage `mode`
 4. Quality guards (`constrain`, `validate`, `retry`)
@@ -220,10 +221,9 @@ What this teaches:
 - It is stronger than prompt wording alone.
 - top-level `structuredOutputMode` decides how Datagen obtains constrained
   output from the backend:
-  - `object`: provider/schema-based structured generation
-  - `json`: backend JSON-object mode + local validation
-  - `json-array`: backend JSON-object mode + strip one outer array wrapper + local validation
-  - `off`: prompt/text generation + local validation
+  - `native`: provider-native structured output
+  - `tool`: schema output through a Vibes tool call
+  - `prompted`: schema prompting plus Vibes validation
 
 > **Callout: Use `constrain` early** If a stage output has a known schema, add
 > `constrain` sooner rather than later.
@@ -352,8 +352,8 @@ transform:
     source: inline
     code: |
       local ctx = ...
-      local turn = Datagen.clone(ctx.turn)
-      local text = Datagen.get(turn, "text", "")
+      local turn = Object.clone(ctx.turn)
+      local text = Object.get(turn, "text", "")
       turn.length_class = (#text <= 500) and "short" or "long"
       return turn
   turnWhen:

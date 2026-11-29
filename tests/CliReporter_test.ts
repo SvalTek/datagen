@@ -208,16 +208,19 @@ Deno.test("CliReporter warning output clears an active progress line first", () 
     stageIdentifier: "rewrite",
     stageIndex: 0,
     recordIndex: 4,
-    kind: "invalid_json",
-    message: "Model returned malformed JSON",
+    kind: "validator_mismatch",
+    message: "Rewrite drifted from the original turn",
   });
 
   assertEquals(rawStdout.length, 2);
   assertStringIncludes(rawStdout[0], "\r[rewrite] 1/3");
   assertStringIncludes(rawStdout[1], "\r");
   assertStringIncludes(rawStdout[1], "\n");
-  assertEquals(stdout[0], "WARN stage=rewrite record=4 kind=invalid_json");
-  assertEquals(stdout[1], "  Model returned malformed JSON");
+  assertEquals(
+    stdout[0],
+    "WARN stage=rewrite record=4 kind=validator_mismatch",
+  );
+  assertEquals(stdout[1], "  Rewrite drifted from the original turn");
 });
 
 Deno.test("CliReporter full mode only emits full report output", () => {

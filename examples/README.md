@@ -32,7 +32,8 @@ These examples are designed to be copyable and educational.
 - `sharegpt-rewrite.pipeline.yaml`
   - ShareGPT-style `conversation_rewrite`
   - rewrite contract uses raw turn text, not JSON wrapper output
-  - bundled sample ShareGPT-like input under `examples/data/sample-sharegpt.jsonl`
+  - bundled sample ShareGPT-like input under
+    `examples/data/sample-sharegpt.jsonl`
 - `05_lua_stage_flags.pipeline.yaml`
   - `mode: lua` inline script
   - computes deterministic branch flags for `when` conditions
@@ -42,18 +43,25 @@ These examples are designed to be copyable and educational.
 - `07_lua_bindings_triage.pipeline.yaml`
   - realistic support-ticket triage pipeline
   - file-backed Lua preprocessing + inline Lua model calls
-  - `LLM.generate(...)` + `LLM.generateObject(...)`
+  - `LLM.generate(...):await()` + `LLM.generateObject(...):await()`
   - conditional escalation branch with `when`
   - Lua-to-`iter` handoff for parallel reply drafting
   - final Lua packaging to markdown + JSONL outputs
 - `08_story_object_bridge.pipeline.yaml`
   - prose -> constrained object -> prose round-trip
   - Lua stage selects one structured action and synthesizes a bridge user turn
-  - final Lua stage collapses generation mechanics into a clean conversation record
+  - final Lua stage collapses generation mechanics into a clean conversation
+    record
 - `09_lua_inline_think_postprocess.pipeline.yaml`
   - `conversation_rewrite` with file-backed `turnPostprocess`
-  - demonstrates robust inline `<think>` normalization in a real rewrite workflow
-  - includes fixture input under `examples/data/09_inline_think_postprocess_fixture.jsonl`
+  - demonstrates robust inline `<think>` normalization in a real rewrite
+    workflow
+  - includes fixture input under
+    `examples/data/09_inline_think_postprocess_fixture.jsonl`
+- `10_sequential_generated_history.pipeline.yaml`
+  - sequential synthetic generation with `includeHistory`
+  - explicit role-bearing synthetic `history`
+  - Vibes history trimming through `maxHistoryTokens`
 
 ## Run
 

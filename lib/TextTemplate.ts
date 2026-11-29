@@ -3,7 +3,7 @@ interface TemplateArgs {
 }
 
 export interface TextTemplate {
-  (args?: TemplateArgs, ...positional: any[]): string;
+  (args?: TemplateArgs, ...positional: any[]): Promise<string>;
 
   template: string;
   render(args?: TemplateArgs, positional?: any[]): Promise<string>;
@@ -45,7 +45,7 @@ export class TextTemplate extends Function {
       },
       apply(target, _thisArg, argArray) {
         return target(...argArray);
-      }
+      },
     });
 
     Object.setPrototypeOf(proxy, new.target.prototype);
@@ -54,7 +54,7 @@ export class TextTemplate extends Function {
 
   public async render(
     args: TemplateArgs = {},
-    positional: any[] = []
+    positional: any[] = [],
   ): Promise<string> {
     let out = this.template;
 
@@ -73,7 +73,7 @@ export class TextTemplate extends Function {
 
         resolved = await resolved;
         return [key, resolved] as const;
-      })
+      }),
     );
 
     // ---- Stage 2: apply replacements in deterministic order ----
@@ -95,7 +95,6 @@ export class TextTemplate extends Function {
     return out;
   }
 
-
   public override toString(): string {
     throw new Error("Use await template() instead of toString()");
   }
@@ -116,14 +115,14 @@ export class TextTemplate extends Function {
     return new (this.constructor as any)(
       this.template
         .split("\n")
-        .map(line => (line.trim() ? pad + line : line))
-        .join("\n")
+        .map((line) => (line.trim() ? pad + line : line))
+        .join("\n"),
     );
   }
 
   public trimLines(): TextTemplate {
     return new (this.constructor as any)(
-      this.template.split("\n").map(l => l.trimEnd()).join("\n")
+      this.template.split("\n").map((l) => l.trimEnd()).join("\n"),
     );
   }
 }
@@ -183,7 +182,6 @@ export class TextTemplate extends Function {
 // Support Team
 //----
 // This demonstrates how the TextTemplate class can create complex templates that can be rendered with dynamic data, including nested templates and async functions.
-
 
 // const greeting = new TextTemplate(`Hello, {name}!`);
 // const farewell = new TextTemplate(`Goodbye, {name}!`);

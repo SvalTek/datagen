@@ -8,24 +8,28 @@ Available runtime bindings used in these examples:
 
 - `local ctx = ...`
   - stage execution context object from Datagen
-- `Datagen.emitWarning(kind, message)`
+- `Diagnostics.warning(kind, message)`
   - emit non-fatal warnings into run report/console warnings mode
-- `Datagen.emitMetric / emitNote / emitDebug`
+- `Diagnostics.metric / note / debug`
   - attach trace telemetry to the current Lua stage
-- `Datagen.get / getOrThrow / has / set / setOrCreate / delete / merge`
+- `Object.get / getOrThrow / has / set / setOrCreate / delete / merge`
   - path and object manipulation helpers
-- `Datagen.map / filter / reduce / groupBy / indexBy / countBy`
+- `List.map / filter / reduce / groupBy / indexBy / countBy`
   - collection helpers for array-like tables
-- `Datagen.toJson / prettyJson / toJsonl / fromJson / fromJsonl`
+- `Json.encode / pretty / encodeLines / decode / decodeLines`
   - JSON and JSONL conversion helpers
-- `Datagen.trim / lower / upper / slug / normalizeWhitespace / truncate`
+- `Text.trim / lower / upper / slug / normalizeWhitespace / truncate`
   - string utility helpers
-- `Datagen.textTemplate / bullets / numbered / codeFence / prompt`
+- `Prompt.render / bullets / numbered / codeFence / join`
   - deterministic formatting and prompt-building helpers
 - `LLM.generate / generateObject / generateJson / generateMany`
   - model helpers for text and JSON
 - `LLM.withRetry / generateObjectWithRetry`
   - helper-local retry wrappers
+
+LLM methods and `Prompt.render` return promises; use `:await()` to obtain their
+results. A callback invoked from JavaScript that needs to await must be wrapped
+with `async(function(...) ... end)`. Collection callbacks remain synchronous.
 
 ## Pattern 1: Compute Branch Flags
 
@@ -94,12 +98,12 @@ stages:
 
 ## Pattern 3: Emit Soft Warnings
 
-Use `Datagen.emitWarning` for non-fatal quality signals.
+Use `Diagnostics.warning` for non-fatal quality signals.
 
 ```lua
 local ctx = ...
 if not ctx.stageInput or not ctx.stageInput.records then
-  Datagen.emitWarning("lua.missing_records", "records array missing; returning empty output")
+  Diagnostics.warning("lua.missing_records", "records array missing; returning empty output")
   return { records = {} }
 end
 return ctx.stageInput
@@ -127,17 +131,17 @@ call.
 
 ```lua
 local summary = LLM.generate(
-  "Summarize in 1 sentence: " .. Datagen.toJson(ctx.stageInput),
+  "Summarize in 1 sentence: " .. Json.encode(ctx.stageInput),
   { max_tokens = 80, temperature = 0.2 }
-)
+):await()
 
 local route = LLM.generateObject(
   "Return JSON object only: {\"route\":\"review|approve\"}",
   { max_tokens = 40, temperature = 0 }
-)
+):await()
 
 return {
-  summary = Datagen.trim(summary),
+  summary = Text.trim(summary),
   route = route.route
 }
 ```
@@ -147,15 +151,15 @@ return {
 Use collection helpers to keep Lua stages concise and deterministic.
 
 ```lua
-local tickets = Datagen.requirePath(Datagen.stageInput(), "tickets")
-local grouped = Datagen.groupBy(tickets, "product")
-local ids = Datagen.pluck(tickets, "id")
-local highPriority = Datagen.filter(tickets, function(item)
-  return Datagen.get(item, "priority") == "high"
+local tickets = Check.requirePath(Stage.input(), "tickets")
+local grouped = List.groupBy(tickets, "product")
+local ids = List.pluck(tickets, "id")
+local highPriority = List.filter(tickets, function(item)
+  return Object.get(item, "priority") == "high"
 end)
 
-Datagen.emitMetric("ticket_count", #tickets)
-Datagen.emitNote("lua.products", Datagen.countBy(tickets, "product"))
+Diagnostics.metric("ticket_count", #tickets)
+Diagnostics.note("lua.products", List.countBy(tickets, "product"))
 
 return {
   ids = ids,
@@ -175,17 +179,17 @@ local payload = {
   body = "Customer reports token is always expired."
 }
 
-local prompt = Datagen.prompt({
+local prompt = Prompt.join({
   "Summarize this support ticket in one sentence.",
-  Datagen.bullets({
+  Prompt.bullets({
     "Focus on customer-visible impact",
     "Do not invent root cause"
   }),
-  Datagen.codeFence(Datagen.prettyJson(payload), "json")
+  Prompt.codeFence(Json.pretty(payload), "json")
 })
 
-local summary = LLM.withRetry(prompt, { max_tokens = 80 }, { maxAttempts = 2 })
-return { summary = Datagen.normalizeWhitespace(summary) }
+local summary = LLM.withRetry(prompt, { max_tokens = 80 }, { maxAttempts = 2 }):await()
+return { summary = Text.normalizeWhitespace(summary) }
 ```
 
 ## Anti-Patterns

@@ -1,52 +1,45 @@
 # StageExecutionEngine — Stage Lifecycle
 
-**File:** `lib/StageExecutionEngine.ts` (~1,000 lines)
+**File:** `lib/StageExecutionEngine.ts`
 
 ## Overview
 
-StageExecutionEngine is the core runtime that resolves the stage DAG and executes each stage according to its mode. It manages concurrency, checkpoint/restore, and progress reporting.
+Resolves the Datagen stage DAG, evaluates conditions, dispatches the five stage
+modes, collects traces/warnings/metadata, and stops dependency chains after a
+failure.
 
-## Stage Modes
+## Stage modes
 
-| Mode | Description |
-|---|---|
-| `llm` | LLM completion via ChatSession |
-| `iter` | Iterate over input fields, run sub-stages per value |
-| `batch` | Batch-process records with configurable concurrency |
-| `record_transform` | Transform each record via field mapping expressions |
-| `lua` | Execute Lua script via LuaStageRuntime |
-| `agent` | Tool-calling agent loop via ChatSession |
-| `delegate` | Delegate to a sub-pipeline (sibling task file) |
-| `fetch_url` | HTTP fetch a URL per record |
-| `embed` | Generate embeddings via ChatSession |
-| `merge` | Merge multiple input datasets |
+| Mode                | Description                                                  |
+| ------------------- | ------------------------------------------------------------ |
+| `batch`             | One stage-generation Agent call for the resolved input       |
+| `iter`              | One stage-generation Agent call per dependency-array item    |
+| `record_transform`  | Conversation rewrite over dataset records                    |
+| `workflow_delegate` | Run a child Datagen workflow                                 |
+| `lua`               | Execute deterministic Lua, optionally calling the text Agent |
 
-## Key Functions
+## LLM execution
 
-### `executeStages()` (lines 937–2498, 1,561 lines)
-The main execution orchestrator. Handles:
-- Dependency graph resolution and DAG ordering
-- Concurrency control via shared work-queue
-- Checkpoint save/restore between stages
-- Mode-specific dispatch for all 10 modes
-- Streaming output to `CliReporter`
-- Error collection and first-error-stop semantics
+`batch` and `iter` compile context through `llm/context_compiler.ts` and call a
+`StageGenerationAgent`. Constrained stages use Vibes structured output;
+unconstrained stages retain Datagen JSON parsing/repair. Datagen still owns
+validation, retry feedback, trace construction, and metadata aggregation.
 
-### `callStageOnce()` (lines 565–853, 288 lines)
-Per-stage dispatch that routes to the handler for the stage's mode. Contains the mode switch logic and pre/post-processing common to all modes.
+An `iter` stage with `includeHistory: true` uses one
+`GeneratedHistoryController` across its ordered items. It commits messages only
+after the logical call has passed parsing and validation. Ordinary iter calls
+remain isolated.
 
-## Concurrency Model
-- Work-queue with configurable concurrency limit
-- First-error-stop: when any stage fails, remaining stages are cancelled
-- **Limitation:** In-flight operations are not cancelled upon error — they complete before shutdown
-- **Limitation:** No timeout enforcement for individual stage execution
+Lua keeps the public `LLM.*` surface unchanged. A history-enabled Lua stage
+retains successful interactions across its sequential helper calls without
+injecting the Lua stage's descriptive `instructions` into each raw Lua prompt.
 
-## Known Issues
-- `executeStages()` at 1,561 lines is the single largest function in the codebase — mixes DAG resolution, dispatch, checkpointing, streaming, and error handling
-- `callStageOnce()` at 288 lines should be decomposed into per-mode handler functions
-- No cancellation signal propagation to in-flight ChatSession or Lua calls
+## Concurrency
 
-## Testing
-- Tests via `StageExecutionEngine_test.ts`
-- Covers DAG topological sort, deadlock detection
-- No concurrency race condition tests
+`iter` and `record_transform` use the stage worker count capped by the CLI
+parallelism setting. Generated history requires sequential execution and is
+rejected for `iter` only when that capped, effective worker count is greater
+than one.
+
+Streaming checkpoint/resume is coordinated by `WorkflowRuntime`; it is not
+general per-stage checkpointing.

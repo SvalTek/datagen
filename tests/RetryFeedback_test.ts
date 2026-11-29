@@ -1,23 +1,6 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { buildRetryFeedbackAppendix } from "../lib/RetryFeedback.ts";
 
-Deno.test("RetryFeedback formats invalid json failures", () => {
-  const text = buildRetryFeedbackAppendix({
-    attempt: 1,
-    maxAttempts: 3,
-    failureKind: "invalid_json",
-    reason: "Model output is not valid JSON",
-  });
-
-  assertStringIncludes(text, "Previous Attempt Failed:");
-  assertStringIncludes(text, "- Reason:");
-  assertStringIncludes(text, "Next Attempt: 2 of 3");
-  assertStringIncludes(
-    text,
-    "Previous response was not valid JSON parseable by JSON.parse.",
-  );
-});
-
 Deno.test("RetryFeedback formats validator failures as compact hint reasons", () => {
   const text = buildRetryFeedbackAppendix({
     attempt: 1,
@@ -121,20 +104,6 @@ Deno.test("RetryFeedback does not include previous output excerpt for non not_re
     ),
     false,
   );
-});
-
-Deno.test("RetryFeedback formats invalid content payload failures", () => {
-  const text = buildRetryFeedbackAppendix({
-    attempt: 1,
-    failureKind: "invalid_content_output",
-    reason: "Turn rewrite output must contain content",
-  });
-
-  assertStringIncludes(
-    text,
-    "The response must be exactly one JSON object containing string field 'content'.",
-  );
-  assertEquals(text.includes("Validation Issues:"), false);
 });
 
 Deno.test("RetryFeedback formats empty text output failures for rewrite retries", () => {

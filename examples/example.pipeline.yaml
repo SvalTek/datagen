@@ -5,13 +5,6 @@ description: Multi-stage synthetic fintech account risk and behavior dataset.
 model: qwen2.5:14b
 provider: ollama
 endpoint: http://localhost:11434/
-models:
-  - model: qwen2.5:14b
-    provider: ollama
-    endpoint: http://localhost:11434/
-  - model: qwen2.5-coder:14b
-    provider: ollama
-    endpoint: http://localhost:11434/
 outputDir: ./output
 stages:
   - name: seed_accounts
@@ -48,7 +41,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -101,7 +100,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -154,7 +159,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0
@@ -222,7 +233,13 @@ stages:
                 values: ["NA", "EU", "LATAM", "APAC"]
               industry:
                 type: enum
-                values: ["retail", "logistics", "health", "education", "finance"]
+                values: [
+                  "retail",
+                  "logistics",
+                  "health",
+                  "education",
+                  "finance",
+                ]
               accountAgeMonths:
                 type: number
                 min: 0

@@ -1,36 +1,54 @@
-# LuaStageRuntime — Lua Script Execution
+# LuaStageRuntime — Lua Execution
 
-**File:** `lib/LuaStageRuntime.ts` (~1,200 lines)
+**File:** `lib/LuaStageRuntime.ts`
 
-## Overview
+Runs an inline or workflow-local Lua script in a fresh WebLuaBridge instance.
+The same execution boundary serves Lua stages and conversation-rewrite turn
+preprocessing/postprocessing. Binding implementations live in `lbindings/`.
 
-Executes Lua scripts within pipeline stages (`lua` mode). Uses LuaBridge for Deno-to-Lua integration. Supports:
-- Inline Lua code or external script files
-- Function entry points with record-level access
-- Lua-side dot-path traversal for dataset field access
+## Core Types
 
-## Key Functions
+| Type                       | Purpose                                                                                 |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| `ExecuteLuaStageInput`     | Stage, workflow path, context, runtime overrides, and optional model-request capability |
+| `LuaStageExecutionContext` | Stage inputs and prior outputs, plus caller-specific context fields                     |
+| `LuaLlmRequestResult`      | Model output with a callback that commits accepted generated history                    |
+| `ExecuteLuaStageResult`    | Success/output or failure/cause, with diagnostics and script metadata                   |
 
-| Function | Purpose |
-|---|---|
-| `runLuaStage(script, record, context)` | Execute Lua function against a single record |
-| `compileScript(source)` | Pre-compile Lua script for repeated execution |
-| `callFunction(name, args)` | Call a named Lua function from Deno |
-| `getField(path)` | Access nested Lua table fields via dot-path |
+These types are defined in `lbindings/types.ts` and re-exported by this module.
 
-## Known Issues
-- **6 empty `catch {}` blocks** — highest density in the codebase; Lua errors are silently swallowed
-- **No sandboxing** — Lua scripts share runtime internals; malicious scripts have full access to Lua standard library
-- **No timeout enforcement** — runaway Lua scripts block the pipeline indefinitely
-- Triple-dot-path traversal reimplemented here (duplicate of `ObjectPath.ts`)
-- Lua state is reused across stages — global namespace pollution between scripts
+## `executeLuaStage(input)`
 
-## Security
-**P0 concern:** Lua runtime executes arbitrary code from pipeline YAML files. If pipelines come from untrusted sources, this is an RCE vector. Mitigation:
-- Wrap each stage in a fresh Lua state
-- Restrict available Lua libraries
-- Add timeout guardrails
-- Log all Lua execution errors
+Returns `Promise<ExecuteLuaStageResult>`. Inline scripts use `stage.lua.code`;
+file scripts resolve relative to the workflow file and must remain within its
+directory after resolving symlinks. The script receives context as a vararg:
 
-## Testing
-- No unit tests found for LuaStageRuntime
+```lua
+local ctx = ...
+return { value = Object.get(ctx.stageInput, "value", 0) }
+```
+
+Each invocation creates its own bridge and diagnostic buffers. Standard
+libraries are enabled. Runtime precedence is stage overrides, workflow defaults,
+then built-in defaults. The bridge closes in `finally`, including initialization
+and execution failures.
+
+The result must be JSON-serializable. Missing returns, functions, non-finite
+numbers, and circular references fail output validation. Script loading failures
+use `lua_script_load_failed`; invalid outputs use `lua_invalid_output`; bridge
+initialization or execution failures use `lua_execution_failed`. Structured
+WebLuaBridge errors remain available as `cause`.
+
+## Binding Boundary
+
+Decorated modules install `Stage`, `Diagnostics`, `Check`, `Object`, `List`,
+`Json`, `Text`, `Regex`, `Prompt`, and `LLM`. Namespace helpers are read-only.
+There is no flat `Datagen` table.
+
+`LLM.*` and `Prompt.render` return promises resolved in Lua with `:await()`. The
+caller supplies model execution through `llmRequest`; bindings do not access the
+workflow runtime or create their own model executor. JSON helpers commit
+generated history only after parsing and accepting the returned value.
+
+See [Lua Stage Reference](../lua-stage-reference.md) for script-facing contracts
+and [Lua Bindings](./luabindings.md) for module responsibilities.

@@ -37,7 +37,6 @@ stages:
       filePath: ./lua/normalize.lua
       runtime:
         functionTimeoutMs: 1000
-        openStandardLibs: false
     constrain:
       type: object
       shape:

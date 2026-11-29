@@ -83,7 +83,7 @@ stages:
         "normalized": "...",
         "quality": number
       }
-    history: Preserve meaning while cleaning noisy formatting.
+    context: Preserve meaning while cleaning noisy formatting.
     retry:
       enabled: true
       maxAttempts: 2

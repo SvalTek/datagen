@@ -191,7 +191,9 @@ export function constrainToZodSchema(constrain: unknown): ZodTypeAny {
       .map((issue) => `${formatPath(issue.path)}: ${issue.message}`)
       .join("; ");
     throw new Error(
-      `Invalid constrain declaration: ${message || "expected typed schema node"}`,
+      `Invalid constrain declaration: ${
+        message || "expected typed schema node"
+      }`,
       { cause: parsed.error },
     );
   }

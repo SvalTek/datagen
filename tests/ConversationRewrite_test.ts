@@ -1,20 +1,18 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
-  ChatSession,
   type ChatTransport,
   type ChatTransportPayload,
-} from "../lib/ChatSession.ts";
-import {
-  buildConversationRewritePrompt,
-  rewriteConversationRecord,
-} from "../lib/ConversationRewrite.ts";
+  TestLlmExecutor,
+} from "./TestLlmExecutor.ts";
+import { ConversationRewriteAgent } from "../lib/llm/agents/conversation_rewrite_agent.ts";
+import { rewriteConversationRecord } from "../lib/ConversationRewrite.ts";
 import type { StageInput } from "../structures/TaskSchema.ts";
 
 function makeSessionFactory(
   responses: Array<string | Error>,
   seenPayloads: ChatTransportPayload[],
-  defaultOptions: ConstructorParameters<typeof ChatSession>[1] = {},
-): () => ChatSession {
+  defaultOptions: ConstructorParameters<typeof TestLlmExecutor>[1] = {},
+): () => ConversationRewriteAgent {
   let callIndex = 0;
   const transport: ChatTransport = {
     endpoint: "mock://rewrite",
@@ -28,13 +26,97 @@ function makeSessionFactory(
     },
   };
 
-  const baseSession = new ChatSession("mock-model", defaultOptions, transport);
-  return () => baseSession.fork();
+  const baseSession = new TestLlmExecutor(
+    "mock-model",
+    defaultOptions,
+    transport,
+  );
+  return () =>
+    new ConversationRewriteAgent(baseSession, {
+      provider: "openai",
+      model: "mock-model",
+      endpoint: "http://mock.local",
+    });
 }
 
-Deno.test("buildConversationRewritePrompt includes prior turns and current target turn", () => {
+Deno.test("rewriteConversationRecord limits history to the most recent priorTurns", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
   const stage: StageInput = {
-    instructions: "Rewrite the assistant turn",
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      priorTurns: 2,
+    },
+  };
+
+  await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "turn 0" },
+        { from: "human", value: "turn 1" },
+        { from: "human", value: "turn 2" },
+        { from: "human", value: "turn 3" },
+        { from: "gpt", value: "the answer" },
+      ],
+    },
+    stage,
+    makeSessionFactory(["rewritten"], seenPayloads),
+  );
+
+  // The two turns adjacent to the target survive; the earlier ones are
+  // dropped, because the head of a conversation carries the least relevance
+  // to the turn being rewritten.
+  const history = seenPayloads[0].messages.slice(1, -1);
+  assertEquals(history.map((message) => message.content), [
+    "turn 2",
+    "turn 3",
+  ]);
+});
+
+Deno.test("rewriteConversationRecord priorTurns zero sends no conversation history", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    mode: "record_transform",
+    transform: {
+      kind: "conversation_rewrite",
+      conversationsPath: "conversations",
+      roleField: "from",
+      contentField: "value",
+      targetRoles: ["gpt"],
+      priorTurns: 0,
+    },
+  };
+
+  await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "turn 0" },
+        { from: "gpt", value: "the answer" },
+      ],
+    },
+    stage,
+    makeSessionFactory(["rewritten"], seenPayloads),
+  );
+
+  // Only the system message and the final target-turn prompt remain.
+  assertEquals(seenPayloads[0].messages.map((message) => message.role), [
+    "system",
+    "user",
+  ]);
+});
+
+Deno.test("rewriteConversationRecord stage priorTurns applies when transform omits it", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
+  const stage: StageInput = {
+    instructions: "Rewrite the assistant turn.",
+    priorTurns: 1,
+    mode: "record_transform",
     transform: {
       kind: "conversation_rewrite",
       conversationsPath: "conversations",
@@ -42,80 +124,57 @@ Deno.test("buildConversationRewritePrompt includes prior turns and current targe
       contentField: "value",
       targetRoles: ["gpt"],
     },
-    mode: "record_transform",
   };
 
-  const prompt = buildConversationRewritePrompt(
+  await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "turn 0" },
+        { from: "human", value: "turn 1" },
+        { from: "gpt", value: "the answer" },
+      ],
+    },
     stage,
-    [{ from: "human", value: "Hi" }],
-    { from: "gpt", value: "Hello" },
+    makeSessionFactory(["rewritten"], seenPayloads),
   );
 
-  assertStringIncludes(prompt, "Rewrite Task:");
-  assertStringIncludes(prompt, "Prior Conversation Turns:");
-  assertStringIncludes(prompt, "Turn 1:");
-  assertStringIncludes(prompt, "[human]: Hi");
-  assertStringIncludes(prompt, "Current Target Turn:");
-  assertStringIncludes(prompt, "[gpt]: Hello");
-  assertStringIncludes(prompt, "Rewrite Output Rules:");
-  assertStringIncludes(
-    prompt,
-    "Return only the full rewritten target turn text.",
-  );
-  assertStringIncludes(
-    prompt,
-    "Do not include any text before or after the rewritten turn.",
-  );
   assertEquals(
-    prompt.indexOf("Prior Conversation Turns:") <
-      prompt.indexOf("Rewrite Task:"),
-    true,
-  );
-  assertEquals(
-    prompt.indexOf("Rewrite Output Rules:") <
-      prompt.indexOf("Current Target Turn:"),
-    true,
+    seenPayloads[0].messages.slice(1, -1).map((message) => message.content),
+    ["turn 1"],
   );
 });
 
-Deno.test("buildConversationRewritePrompt includes rewrite rules and history", () => {
+Deno.test("rewriteConversationRecord transform priorTurns overrides the stage value", async () => {
+  const seenPayloads: ChatTransportPayload[] = [];
   const stage: StageInput = {
-    instructions: "Rewrite the assistant turn",
-    history: "The user prefers British spelling.",
-    rules: {
-      include: ["Keep proper names unchanged"],
-      exclude: ["Do not add emojis"],
-    },
+    instructions: "Rewrite the assistant turn.",
+    priorTurns: 1,
+    mode: "record_transform",
     transform: {
       kind: "conversation_rewrite",
       conversationsPath: "conversations",
       roleField: "from",
       contentField: "value",
       targetRoles: ["gpt"],
+      priorTurns: 2,
     },
-    mode: "record_transform",
   };
 
-  const prompt = buildConversationRewritePrompt(
+  await rewriteConversationRecord(
+    {
+      conversations: [
+        { from: "human", value: "turn 0" },
+        { from: "human", value: "turn 1" },
+        { from: "gpt", value: "the answer" },
+      ],
+    },
     stage,
-    [{ from: "human", value: "Hi" }],
-    { from: "gpt", value: "Hello" },
+    makeSessionFactory(["rewritten"], seenPayloads),
   );
 
-  assertStringIncludes(
-    prompt,
-    "Rules (include):\n- Keep proper names unchanged",
-  );
-  assertStringIncludes(prompt, "Rules (exclude):\n- Do not add emojis");
-  assertStringIncludes(prompt, "History:\nThe user prefers British spelling.");
-  assertEquals(prompt.includes("System:\n"), false);
   assertEquals(
-    prompt.indexOf("Rules (include):") < prompt.indexOf("Rewrite Task:"),
-    true,
-  );
-  assertEquals(
-    prompt.indexOf("History:") < prompt.indexOf("Rewrite Task:"),
-    true,
+    seenPayloads[0].messages.slice(1, -1).map((message) => message.content),
+    ["turn 0", "turn 1"],
   );
 });
 
@@ -151,30 +210,47 @@ Deno.test("rewriteConversationRecord sends stage system as a system message", as
     "user",
     "user",
   ]);
+  // The per-call system channel carries the agent role, then the stage system
+  // block, then the free instructions channel with the standing contract.
+  const systemMessage = seenPayloads[0].messages[0].content;
+  assertStringIncludes(
+    systemMessage,
+    "You rewrite one target turn in a Datagen conversation record.",
+  );
+  assertStringIncludes(systemMessage, "Use a dry editorial voice.");
+  assertStringIncludes(
+    systemMessage,
+    "Return only the complete rewritten target-turn text",
+  );
   assertEquals(
-    seenPayloads[0].messages[0].content.startsWith(
-      "Use a dry editorial voice.",
-    ),
+    systemMessage.indexOf(
+      "You rewrite one target turn in a Datagen conversation record.",
+    ) < systemMessage.indexOf("Use a dry editorial voice."),
     true,
   );
-  assertStringIncludes(
-    seenPayloads[0].messages[0].content,
-    "Rewrite Output Rules:",
-  );
-  assertEquals(seenPayloads[0].messages[1].content, "Hi");
+  // The agent standing contract is folded into the same system message; the
+  // stage.instructions block belongs to the final user turn, not that channel.
   assertEquals(
-    seenPayloads[0].messages[seenPayloads[0].messages.length - 1].content
-      .includes("System:\n"),
+    systemMessage.includes("<instructions>\nRewrite the assistant turn."),
     false,
+  );
+  // The source history turn is a real user message, not part of the prompt.
+  assertEquals(seenPayloads[0].messages[1].content, "Hi");
+  const finalPrompt =
+    seenPayloads[0].messages[seenPayloads[0].messages.length - 1].content;
+  assertEquals(
+    finalPrompt,
+    "<instructions>\nRewrite the assistant turn.\n</instructions>\n\n" +
+      "<target_turn>\nHello there\n</target_turn>",
   );
 });
 
-Deno.test("rewriteConversationRecord puts rules and examples in system while history stays in final prompt", async () => {
+Deno.test("rewriteConversationRecord keeps examples instructional and source history as turns", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
   const stage: StageInput = {
     system: "Use a dry editorial voice.",
     instructions: "Rewrite the assistant turn.",
-    history: "The user prefers British spelling.",
+    context: "The user prefers British spelling.",
     rules: {
       include: ["Keep proper names unchanged"],
       exclude: ["Do not add emojis"],
@@ -212,110 +288,58 @@ Deno.test("rewriteConversationRecord puts rules and examples in system while his
     seenPayloads[0].messages[seenPayloads[0].messages.length - 1].content;
 
   assertStringIncludes(systemMessage, "Use a dry editorial voice.");
+
+  // Static stage blocks live in the final user turn, ordered
+  // context < examples < rules < instructions < target_turn.
+  const contextAt = finalPrompt.indexOf("<context>\n");
+  const examplesAt = finalPrompt.indexOf("<examples>\n");
+  const rulesAt = finalPrompt.indexOf("<rules>\n");
+  // The agent contract itself mentions <instructions> in prose, so anchor the
+  // ordering on the wrapped stage block.
+  const stageInstructionsAt = finalPrompt.indexOf(
+    "<instructions>\nRewrite the assistant turn.",
+  );
+  const targetTurnAt = finalPrompt.indexOf("<target_turn>\n");
+  assertEquals(
+    contextAt < examplesAt && examplesAt < rulesAt &&
+      rulesAt < stageInstructionsAt && stageInstructionsAt < targetTurnAt,
+    true,
+  );
+  // The system channel holds the agent role, stage.system and the agent
+  // standing contract. The agent prose names the block tags, so anchor on the
+  // wrapped blocks, not on the bare tag names.
   assertStringIncludes(
     systemMessage,
+    "You rewrite one target turn in a Datagen conversation record.",
+  );
+  assertEquals(
+    systemMessage.includes("<context>\n") ||
+      systemMessage.includes("<examples>\n"),
+    false,
+  );
+  assertStringIncludes(
+    finalPrompt,
+    "<context>\nThe user prefers British spelling.\n</context>",
+  );
+  assertStringIncludes(
+    finalPrompt,
     "Rules (include):\n- Keep proper names unchanged",
   );
-  assertStringIncludes(systemMessage, "Rules (exclude):\n- Do not add emojis");
-  assertStringIncludes(systemMessage, "Examples:\nExample 1:");
-  assertStringIncludes(systemMessage, "Rewrite Output Rules:");
-  assertEquals(systemMessage.includes("History:"), false);
-
+  assertStringIncludes(finalPrompt, "Rules (exclude):\n- Do not add emojis");
+  assertStringIncludes(finalPrompt, '<example id="ex-1">');
+  assertStringIncludes(finalPrompt, "<input>\nHello</input>");
+  assertStringIncludes(finalPrompt, "<output>\nHello, rewritten</output>");
   assertStringIncludes(
     finalPrompt,
-    "History:\nThe user prefers British spelling.",
+    "<instructions>\nRewrite the assistant turn.\n</instructions>",
   );
-  assertStringIncludes(
-    finalPrompt,
-    "Rewrite Task:\nRewrite the assistant turn.",
-  );
-  assertStringIncludes(finalPrompt, "Current Target Turn:\n[gpt]: Hello there");
-  assertEquals(finalPrompt.includes("Examples:"), false);
-  assertEquals(finalPrompt.includes("Rewrite Output Rules:"), false);
-});
-
-Deno.test("buildConversationRewritePrompt places retry feedback before the final rewrite output rules block", () => {
-  const stage: StageInput = {
-    instructions: "Rewrite the assistant turn",
-    transform: {
-      kind: "conversation_rewrite",
-      conversationsPath: "conversations",
-      roleField: "from",
-      contentField: "value",
-      targetRoles: ["gpt"],
-    },
-    mode: "record_transform",
-  };
-
-  const prompt = buildConversationRewritePrompt(
-    stage,
-    [{ from: "human", value: "Hi" }],
-    { from: "gpt", value: "Hello" },
-    "Previous Attempt Failed:\n- Attempt: 1\n- Failure Kind: invalid_json",
-  );
-
-  const targetIndex = prompt.indexOf("Current Target Turn:");
-  const taskIndex = prompt.indexOf("Rewrite Task:");
-  const retryIndex = prompt.indexOf("Previous Attempt Failed:");
-  const rulesIndex = prompt.indexOf("Rewrite Output Rules:");
-  assertEquals(targetIndex >= 0, true);
-  assertEquals(retryIndex >= 0, true);
-  assertEquals(taskIndex > prompt.indexOf("Examples:"), true);
-  assertEquals(retryIndex > taskIndex, true);
-  assertEquals(rulesIndex > retryIndex, true);
-  assertEquals(targetIndex > rulesIndex, true);
-  assertStringIncludes(
-    prompt.slice(rulesIndex, targetIndex),
-    "Rewrite Output Rules:",
-  );
-  assertEquals(prompt.trimEnd().endsWith("[gpt]: Hello"), true);
-});
-
-Deno.test("buildConversationRewritePrompt includes stage examples", () => {
-  const stage: StageInput = {
-    instructions: "Rewrite the assistant turn",
-    examples: [
-      {
-        input: 'She hesitated. "Fine."',
-        output:
-          'She hesitated.\n<think>I hate that this still matters.</think>\n"Fine."',
-      },
-    ],
-    transform: {
-      kind: "conversation_rewrite",
-      conversationsPath: "conversations",
-      roleField: "from",
-      contentField: "value",
-      targetRoles: ["gpt"],
-    },
-    mode: "record_transform",
-  };
-
-  const prompt = buildConversationRewritePrompt(
-    stage,
-    [{ from: "human", value: "Hi" }],
-    { from: "gpt", value: "Hello" },
-  );
-
-  assertStringIncludes(prompt, "Examples:");
-  assertStringIncludes(prompt, "Example 1:");
-  assertStringIncludes(prompt, 'Input:\nShe hesitated. "Fine."');
-  assertStringIncludes(
-    prompt,
-    'Output:\nShe hesitated.\n<think>I hate that this still matters.</think>\n"Fine."',
-  );
+  // The user turn ends with the target turn; no static block follows it.
+  assertEquals(finalPrompt.trimEnd().endsWith("</target_turn>"), true);
   assertEquals(
-    prompt.indexOf("Prior Conversation Turns:") < prompt.indexOf("Examples:"),
-    true,
-  );
-  assertEquals(
-    prompt.indexOf("Examples:") < prompt.indexOf("Rewrite Task:"),
-    true,
-  );
-  assertEquals(
-    prompt.indexOf("Rewrite Output Rules:") <
-      prompt.indexOf("Current Target Turn:"),
-    true,
+    seenPayloads[0].messages.some((message) =>
+      message.role === "assistant" && message.content === "Hello, rewritten"
+    ),
+    false,
   );
 });
 
@@ -383,8 +407,11 @@ Deno.test("rewriteConversationRecord rewrites only target turns and uses prior r
     "<reasoning>First</reasoning>",
   );
   assertStringIncludes(secondPriorMessages[1].content, "Hello there");
-  assertStringIncludes(secondPrompt, "Current Target Turn:");
-  assertStringIncludes(secondPrompt, "[gpt]: More details");
+  assertStringIncludes(
+    secondPrompt,
+    "<target_turn>\nMore details\n</target_turn>",
+  );
+  assertEquals(secondPrompt.trimEnd().endsWith("</target_turn>"), true);
 });
 
 Deno.test("rewriteConversationRecord traces raw outputs against matching multi-turn attempts", async () => {
@@ -458,8 +485,8 @@ Deno.test("rewriteConversationRecord can preprocess target turns and gate rewrit
         source: "inline",
         code: `
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
-local text = Datagen.get(turn, "value", "")
+local turn = Object.clone(ctx.turn)
+local text = Object.get(turn, "value", "")
 turn.length_class = (#text <= 12) and "short" or "long"
 return turn
 `,
@@ -510,7 +537,7 @@ return turn
   );
 });
 
-Deno.test("rewriteConversationRecord turnPreprocess inherits workflow-level lua runtime defaults", async () => {
+Deno.test("rewriteConversationRecord turnPreprocess always has standard-library access", async () => {
   const seenPayloads: ChatTransportPayload[] = [];
   const stage: StageInput = {
     instructions:
@@ -526,7 +553,7 @@ Deno.test("rewriteConversationRecord turnPreprocess inherits workflow-level lua 
         source: "inline",
         code: `
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
+local turn = Object.clone(ctx.turn)
 turn.seed = table.concat({ "a", "b", "c" }, "|")
 turn.should_rewrite = true
 return turn
@@ -553,9 +580,7 @@ return turn
     ),
     undefined,
     undefined,
-    {
-      openStandardLibs: true,
-    },
+    {},
   );
 
   assertEquals(result.warnings, []);
@@ -578,8 +603,8 @@ Deno.test("rewriteConversationRecord supports any in turnWhen", async () => {
         source: "inline",
         code: `
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
-local text = Datagen.get(turn, "value", "")
+local turn = Object.clone(ctx.turn)
+local text = Object.get(turn, "value", "")
 if #text <= 5 then
   turn.length_class = "short"
 elseif #text <= 20 then
@@ -679,7 +704,7 @@ Deno.test("rewriteConversationRecord skips rewrite when turnPreprocess changes r
         source: "inline",
         code: `
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
+local turn = Object.clone(ctx.turn)
 turn.from = "system"
 return turn
 `,
@@ -727,8 +752,8 @@ Deno.test("rewriteConversationRecord turnPostprocess can fix inline think blocks
         source: "inline",
         code: `
 local ctx = ...
-local turn = Datagen.clone(ctx.turn)
-local text = Datagen.get(turn, "value", "")
+local turn = Object.clone(ctx.turn)
+local text = Object.get(turn, "value", "")
 local start_pos = text:find("<think>", 1, true)
 if not start_pos then
   return turn
@@ -750,9 +775,7 @@ if after ~= "" then table.insert(parts, after) end
 turn.value = table.concat(parts, "\\n")
 return turn
 `,
-        runtime: {
-          openStandardLibs: true,
-        },
+        runtime: {},
       },
     },
   };
@@ -874,10 +897,8 @@ Deno.test("rewriteConversationRecord uses openai reasoning payload when configur
   );
 
   assertEquals(result.warnings.length, 0);
-  assertEquals(seenPayloads[0].think, undefined);
-  assertEquals(seenPayloads[0].extra_body, {
-    reasoning: { enabled: true },
-  });
+  assertEquals(seenPayloads[0].think, true);
+  assertEquals(seenPayloads[0].reasoning_mode, "openai");
 });
 
 Deno.test("rewriteConversationRecord keeps original turn when turn-level validators fail", async () => {
@@ -973,7 +994,10 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
   const secondPrompt =
     seenPayloads[1].messages[seenPayloads[1].messages.length - 1]
       .content;
-  assertStringIncludes(secondPrompt, "Previous Attempt Failed:");
+  assertStringIncludes(
+    secondPrompt,
+    "<previous_attempt>\nPrevious Attempt Failed:",
+  );
   assertStringIncludes(secondPrompt, "- Reason:");
   assertStringIncludes(secondPrompt, "Next Attempt: 2 of 2");
   assertStringIncludes(secondPrompt, "Final Retry:");
@@ -981,6 +1005,24 @@ Deno.test("rewriteConversationRecord retries failed turn rewrite and succeeds on
     secondPrompt,
     "Start with a <reasoning> block before the final answer.",
   );
+  // The retry user turn holds the stage block, then the hint, then
+  // <target_turn>; the system channel carries only the agent contract.
+  assertStringIncludes(
+    secondPrompt,
+    "<instructions>\nRewrite the assistant turn.\n</instructions>",
+  );
+  assertEquals(
+    seenPayloads[1].messages[0].content.includes(
+      "<instructions>\nRewrite the assistant turn.",
+    ),
+    false,
+  );
+  assertEquals(
+    secondPrompt.indexOf("<previous_attempt>") <
+      secondPrompt.indexOf("<target_turn>"),
+    true,
+  );
+  assertEquals(secondPrompt.trimEnd().endsWith("</target_turn>"), true);
 });
 
 Deno.test("rewriteConversationRecord strips one surrounding markdown fence block", async () => {
@@ -1110,10 +1152,11 @@ Deno.test("rewriteConversationRecord retries repeated assistant content against 
   assertEquals(result.traces.length, 3);
   assertEquals(result.traces[1].failureKind, "validator_mismatch");
   assertEquals(result.traces[2].success, true);
-  assertStringIncludes(
-    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content,
-    "previous_same_role_turn.value",
-  );
+  const thirdPrompt =
+    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content;
+  assertStringIncludes(thirdPrompt, "<previous_attempt>");
+  assertStringIncludes(thirdPrompt, "previous_same_role_turn.value");
+  assertEquals(thirdPrompt.trimEnd().endsWith("</target_turn>"), true);
   assertEquals(
     (result.record as any).conversations[3].value,
     "Use one when you need quick lookups, inserts, or updates by key, such as storing users by ID.",
@@ -1224,10 +1267,14 @@ Deno.test("rewriteConversationRecord accepts reasoning-prefix rewrites with must
     retry.traces[0].validationIssues?.[0].message ?? "",
     "original_target_content",
   );
+  const retryPrompt =
+    seenPayloads[1].messages[seenPayloads[1].messages.length - 1].content;
+  assertStringIncludes(retryPrompt, "<previous_attempt>");
   assertStringIncludes(
-    seenPayloads[1].messages[seenPayloads[1].messages.length - 1].content,
+    retryPrompt,
     "Value must differ from ref 'original_target_content'",
   );
+  assertEquals(retryPrompt.trimEnd().endsWith("</target_turn>"), true);
 });
 
 Deno.test("rewriteConversationRecord scoped similarity ignores repeated reasoning but still rejects repeated answer bodies", async () => {
@@ -1288,10 +1335,11 @@ Deno.test("rewriteConversationRecord scoped similarity ignores repeated reasonin
     result.traces[1].validationIssues?.[0].message ?? "",
     "previous_same_role_turn.value",
   );
-  assertStringIncludes(
-    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content,
-    "previous_same_role_turn.value",
-  );
+  const thirdPrompt =
+    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content;
+  assertStringIncludes(thirdPrompt, "<previous_attempt>");
+  assertStringIncludes(thirdPrompt, "previous_same_role_turn.value");
+  assertEquals(thirdPrompt.trimEnd().endsWith("</target_turn>"), true);
   assertEquals(
     (result.record as any).conversations[3].value,
     "<reasoning>Same chain</reasoning> Use one when you need quick lookups, inserts, or updates by key, such as storing users by ID.",
@@ -1376,10 +1424,11 @@ Deno.test("rewriteConversationRecord rejects wrong-topic rewrites that drift awa
     result.traces[1].validationIssues?.[0].message ?? "",
     "original_target_content",
   );
-  assertStringIncludes(
-    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content,
-    "original_target_content",
-  );
+  const thirdPrompt =
+    seenPayloads[2].messages[seenPayloads[2].messages.length - 1].content;
+  assertStringIncludes(thirdPrompt, "<previous_attempt>");
+  assertStringIncludes(thirdPrompt, "original_target_content");
+  assertEquals(thirdPrompt.trimEnd().endsWith("</target_turn>"), true);
   assertEquals(
     (result.record as any).conversations[3].value,
     "<think>Keep it playful.</think> Pineapple on pizza is the chaos goblin of toppings, and whether it belongs depends on whether you like sweet crashing the cheese party.",
